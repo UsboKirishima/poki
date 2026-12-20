@@ -55,7 +55,8 @@ static int test_wrap_around(void) {
 
 static int test_full_overrun(void) {
     pokiRing *r = pokiRingCreate(4);
-    char in[8] = "abcdefgh";
+    char in[8];
+    memcpy(in, "abcdefgh", 8);
     size_t n = 0;
     ASSERT_NOT_NULL(r);
     n = pokiRingPush(r, in, 8);
