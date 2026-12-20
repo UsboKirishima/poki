@@ -1,0 +1,22 @@
+# poki.conf.example - poki configuration
+#
+# SPDX-License-Identifier: <LICENSE>
+#
+# Format:
+#   key value
+#   provider <name> <key> <value>
+#   # comments are ignored
+#
+# This file documents keys currently recognized by poki_config.
+
+# log_level controls verbosity: error, warn, info, debug
+log_level info
+
+# daemon.enabled controls whether pokid should run as a service (planned)
+daemon.enabled yes
+
+# provider.<name>.model - model name for a provider (stored for now)
+provider openai model gpt-4o-mini
+
+# provider.<name>.api_key - secret; config file must be mode 0600 when secrets present
+# provider openai api_key REPLACE_ME

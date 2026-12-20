@@ -93,6 +93,9 @@ lint:
 	else \
 		echo "cppcheck not found (skipping; not installed)"; \
 	fi
+
+docs-check:
+	@./scripts/check-config-example.sh
 clean:
 	rm -rf $(BUILD_DIR)
 help:
