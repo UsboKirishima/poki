@@ -40,24 +40,34 @@
 #include <unistd.h>
 
 /* =============================================================================
- * State machine (IDLE/MUTED only in Phase 1)
+ * Daemon context and state machine (IDLE/MUTED only in Phase 1)
  * ==========================================================================*/
 
+/* pokiDaemon owns all mutable runtime state for the main event-loop thread.
+ * No worker threads touch this struct in Phase 1. */
 struct pokiDaemon {
-    pokiEvLoop *loop;
-    pokiConfig cfg;
-    int listen_fd;
-    char socket_path[512];
-    char config_path[512];
-    int state;
-    int running;
-    uid_t uid;
+    pokiEvLoop *loop;      /* Owned single-threaded epoll event loop. */
+    pokiConfig cfg;        /* Loaded configuration (fixed storage, no heap). */
+    int listen_fd;         /* Owned listening Unix socket fd, or -1. */
+    char socket_path[512]; /* Filesystem path of the IPC socket (unlinked). */
+    char config_path[512]; /* Path passed via --config, or empty if none. */
+    int state;             /* Current POKI_STATE_* (IDLE or MUTED). */
+    int running;           /* 1 while running; cleared on shutdown event/sig. */
+    uid_t uid;             /* Daemon owner UID enforced on SO_PEERCRED. */
 };
 
+/* Return the stable uppercase label for `state`.
+ *
+ * Arguments:  state is a POKI_STATE_* value.
+ * Returns:    "IDLE", "MUTED", or "UNKNOWN" (static string). */
 static const char *stateName(int state) {
     return pokiStateName(state);
 }
 
+/* Forward a state event to the central pokiStateTransition() choke point.
+ *
+ * Arguments:  d is non-NULL daemon context; event is a POKI_EVENT_* value.
+ * Returns:    status code from pokiStateTransition(). */
 static int daemonTransition(struct pokiDaemon *d, int event) {
     return pokiStateTransition(&d->state, &d->running, event);
 }
@@ -66,10 +76,17 @@ static int daemonTransition(struct pokiDaemon *d, int event) {
  * Startup helpers
  * ==========================================================================*/
 
+/* Print command-line usage instructions to stdout.
+ *
+ * Arguments:  prog is argv[0] executable name. */
 static void usage(const char *prog) {
     printf("Usage: %s [--help] [--version] [--config PATH] [--allow-root]\n", prog);
 }
 
+/* Refuse running with effective UID 0 unless the caller opted in.
+ *
+ * Arguments:  allow_root is 1 when --allow-root was passed, 0 otherwise.
+ * Returns:    POKI_OK if permitted, or POKI_EPERM if running as root. */
 static int refuseRoot(int allow_root) {
     if (allow_root) return POKI_OK;
     if (geteuid() == 0) {
@@ -79,6 +96,13 @@ static int refuseRoot(int allow_root) {
     return POKI_OK;
 }
 
+/* Apply baseline process hardening for the daemon.
+ *
+ * Sets umask(077), PR_SET_NO_NEW_PRIVS, PR_SET_DUMPABLE=0, and RLIMIT_CORE=0
+ * so files stay private and secrets/audio are not leaked into core dumps.
+ * Logs warnings if optional kernel primitives fail rather than aborting.
+ *
+ * Returns:    POKI_OK. */
 static int hardenProcess(void) {
     struct rlimit rl;
     umask(077);
@@ -96,6 +120,9 @@ static int hardenProcess(void) {
     return POKI_OK;
 }
 
+/* Send "READY=1\n" to systemd's NOTIFY_SOCKET if present (no-op otherwise).
+ *
+ * Works without linking libsystemd so init systems stay interchangeable. */
 static void sdNotifyReady(void) {
     const char *sock = getenv("NOTIFY_SOCKET");
     int fd = -1;
@@ -117,6 +144,7 @@ static void sdNotifyReady(void) {
     close(fd);
 }
 
+/* Send "STOPPING=1\n" to systemd's NOTIFY_SOCKET if present (no-op otherwise). */
 static void sdNotifyStopping(void) {
     const char *sock = getenv("NOTIFY_SOCKET");
     int fd = -1;
@@ -142,6 +170,10 @@ static void sdNotifyStopping(void) {
  * IPC handling
  * ==========================================================================*/
 
+/* Dispatch one decoded IPC request frame and populate `*resp`.
+ *
+ * Arguments:  d is daemon context; req is received frame; resp receives reply.
+ * Returns:    POKI_OK for known commands, or POKI_EINVAL for unknown opcodes. */
 static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcFrame *resp) {
     memset(resp, 0, sizeof(*resp));
     resp->ver = POKI_IPC_VERSION;
@@ -177,6 +209,12 @@ static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcF
     }
 }
 
+/* Event-loop callback: read one IPC frame, execute it, reply, and close fd.
+ *
+ * Each CLI invocation opens a short-lived connection for one request/response
+ * exchange. If the command requested shutdown, stops the event loop.
+ *
+ * Arguments:  loop, events unused; fd is client socket; user is pokiDaemon*. */
 static void onClient(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     struct pokiDaemon *d = (struct pokiDaemon *)user;
     pokiIpcFrame req;
@@ -200,6 +238,9 @@ static void onClient(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     if (!d->running) pokiEvLoopStop(d->loop);
 }
 
+/* Event-loop callback: accept one same-UID client and register onClient().
+ *
+ * Arguments:  loop, events unused; fd is listening socket; user is pokiDaemon*. */
 static void onAccept(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     struct pokiDaemon *d = (struct pokiDaemon *)user;
     int cfd = -1;
@@ -214,6 +255,10 @@ static void onAccept(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     }
 }
 
+/* Event-loop callback: consume signalfd records for SIGINT/TERM/HUP/CHLD.
+ *
+ * Arguments:  loop is event loop to stop on SIGINT/SIGTERM; fd is signalfd;
+ *             events unused; user is pokiDaemon*. */
 static void onSignal(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     struct pokiDaemon *d = (struct pokiDaemon *)user;
     struct signalfd_siginfo si;
@@ -232,6 +277,13 @@ static void onSignal(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     }
 }
 
+/* =============================================================================
+ * Entry point
+ * ==========================================================================*/
+
+/* Parse CLI flags, harden the process, bind IPC, and run the main event loop.
+ *
+ * Returns:    0 on clean shutdown, 1 on runtime error, 2 on bad CLI usage. */
 int main(int argc, char **argv) {
     struct pokiDaemon d;
     int i = 1;
