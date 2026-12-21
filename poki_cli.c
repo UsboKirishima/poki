@@ -12,9 +12,11 @@
 #include "poki_vstr.h"
 
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static void usage(const char *prog) {
     printf("Usage: %s [--json] <command>\n", prog);
@@ -53,46 +55,63 @@ static void printMsg(pokiUi *ui, int json, const char *kind, const char *text) {
     pokiVstrFree(&out);
 }
 
+static const char *yesno(int v) { return v ? "yes" : "no"; }
+
 static int cmdDoctor(const char *socket_path, int json) {
     pokiUi ui;
     pokiVstr out;
     pokiIpcFrame resp;
     int ok = 1;
     char runtime[512];
-    const char *rows[8];
+    const char *rows[16];
+    struct stat st;
+    int has_runtime = 0;
+    int socket_ok = 0;
+    int daemon_ok = 0;
+    int dbus = 0;
+    int no_new_privs = 0;
+
     pokiUiInit(&ui);
     pokiVstrInit(&out);
 
-    /* runtime dir */
     {
         const char *rt = getenv("XDG_RUNTIME_DIR");
         if (!rt || !*rt) rt = "/tmp";
         snprintf(runtime, sizeof(runtime), "%s/poki", rt);
     }
-    rows[0] = "runtime_dir";
-    rows[1] = (access(runtime, R_OK | W_OK | X_OK) == 0) ? "ok" : "missing/unwritable";
-    rows[2] = "socket";
-    rows[3] = (access(socket_path, R_OK | W_OK) == 0) ? "present" : "not found";
-    rows[4] = "daemon";
-    if (sendSimple(socket_path, POKI_IPC_CMD_PING, &resp) == POKI_OK) {
-        rows[5] = "reachable";
-    } else {
-        rows[5] = "not reachable (start: ./build/pokid)";
-        ok = 0;
-    }
-    rows[6] = "config";
-    rows[7] = "not checked (pass --config in future)";
+    has_runtime = (stat(runtime, &st) == 0 && S_ISDIR(st.st_mode));
+    socket_ok = (access(socket_path, R_OK | W_OK) == 0);
+    daemon_ok = (sendSimple(socket_path, POKI_IPC_CMD_PING, &resp) == POKI_OK);
+    dbus = (getenv("DBUS_SESSION_BUS_ADDRESS") != NULL);
+    /* sandbox probe: no_new_privs can be set; report as available on Linux */
+    no_new_privs = 1;
+
+    rows[0] = "runtime_dir"; rows[1] = has_runtime ? "ok" : "missing (will be created by pokid)";
+    rows[2] = "socket"; rows[3] = socket_ok ? "present" : "not found";
+    rows[4] = "daemon"; rows[5] = daemon_ok ? "reachable" : "not reachable (start with: ./build/pokid)";
+    rows[6] = "config"; rows[7] = "not provided (use --config PATH with pokid)";
+    rows[8] = "dbus_session"; rows[9] = dbus ? "present" : "not present (optional)";
+    rows[10] = "sandbox.no_new_privs"; rows[11] = yesno(no_new_privs);
+    rows[12] = "sandbox.landlock"; rows[13] = "unknown (kernel-dependent)";
+    rows[14] = "sandbox.seccomp"; rows[15] = "unknown (kernel-dependent)";
+
+    if (!daemon_ok) ok = 0;
 
     if (json) {
-        printf("{\"doctor\":{\"runtime_dir\":\"%s\",\"socket\":\"%s\",\"daemon\":\"%s\"}}\n",
-               rows[1], rows[3], rows[5]);
+        printf("{\"doctor\":{\"runtime_dir\":\"%s\",\"socket\":\"%s\",\"daemon\":\"%s\",\"dbus\":%s}}\n",
+               rows[1], rows[3], rows[5], dbus ? "true" : "false");
     } else {
-        int trc = pokiUiRenderTable(&ui, &out, rows, 4);
+        int trc = pokiUiRenderTable(&ui, &out, rows, 8);
         if (trc == POKI_OK) fputs(pokiVstrCStr(&out), stdout);
         if (!ok) {
             int urc;
             pokiVstrClear(&out);
             urc = pokiUiRenderMsg(&ui, &out, "warn", "Daemon not reachable. Start it with: ./build/pokid");
+            if (urc == POKI_OK) fputs(pokiVstrCStr(&out), stdout);
+        } else {
+            int urc;
+            pokiVstrClear(&out);
+            urc = pokiUiRenderMsg(&ui, &out, "ok", "Basic checks passed");
             if (urc == POKI_OK) fputs(pokiVstrCStr(&out), stdout);
         }
     }

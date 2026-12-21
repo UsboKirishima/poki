@@ -1,0 +1,20 @@
+# pokid.service - systemd user unit for poki daemon
+# SPDX-License-Identifier: <LICENSE>
+
+[Unit]
+Description=poki voice assistant daemon (Phase 1 runtime core)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pokid
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# NOTE: future filesystem tool features may conflict with ProtectSystem/ProtectHome.
+# Relax these only with explicit user configuration.
+
+[Install]
+WantedBy=default.target
