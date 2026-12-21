@@ -15,10 +15,10 @@ static int test_parse_basic(void) {
     pokiConfig cfg;
     const char *v = NULL;
     int rc = pokiConfigParseString(&cfg,
-        "# comment\n"
-        "log_level info\n"
-        "provider openai model gpt-test\n",
-        "test.conf");
+                                   "# comment\n"
+                                   "log_level info\n"
+                                   "provider openai model gpt-test\n",
+                                   "test.conf");
     ASSERT_EQ(rc, POKI_OK);
     ASSERT_EQ((long long)pokiConfigCount(&cfg), 2);
     rc = pokiConfigGetString(&cfg, "log_level", &v);
@@ -69,7 +69,8 @@ static int test_secret_mode_refused(void) {
     /* pokiConfigLoad prints a fix hint to stderr; silence during test. */
     FILE *old = freopen("/dev/null", "w", stderr);
     rc = pokiConfigLoad(&cfg, path);
-    if (old) { /* freopen replaced stderr; reopen tty not needed in tests */ }
+    if (old) { /* freopen replaced stderr; reopen tty not needed in tests */
+    }
     /* restore stderr to /dev/stderr if available */
     (void)freopen("/dev/stderr", "w", stderr);
     ASSERT_EQ(rc, POKI_EPERM);

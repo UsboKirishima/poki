@@ -10,16 +10,9 @@
 
 #include "poki_common.h"
 
-enum pokiState {
-    POKI_STATE_IDLE = 0,
-    POKI_STATE_MUTED = 1
-};
+enum pokiState { POKI_STATE_IDLE = 0, POKI_STATE_MUTED = 1 };
 
-enum pokiStateEvent {
-    POKI_EVENT_MUTE = 0,
-    POKI_EVENT_UNMUTE = 1,
-    POKI_EVENT_SHUTDOWN = 2
-};
+enum pokiStateEvent { POKI_EVENT_MUTE = 0, POKI_EVENT_UNMUTE = 1, POKI_EVENT_SHUTDOWN = 2 };
 
 /* Return stable state name. */
 POKI_API const char *pokiStateName(int state);

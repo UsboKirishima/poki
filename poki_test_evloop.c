@@ -108,7 +108,8 @@ static int test_wake(void) {
     int p[2];
     int flag = 0;
     ASSERT_NOT_NULL(loop);
-    /* Use a pipe handler to observe wake causing loop iteration; stop via wake + flag set by handler. */
+    /* Use a pipe handler to observe wake causing loop iteration; stop via wake + flag set by
+     * handler. */
     ASSERT_EQ(pipe(p), 0);
     ASSERT_EQ(pokiEvLoopAddFd(loop, p[0], POKI_EV_READ, onWake, &flag), POKI_OK);
     ASSERT_EQ(pokiEvLoopWake(loop), POKI_OK);

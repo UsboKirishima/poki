@@ -25,10 +25,7 @@ enum pokiUiColorMode {
 };
 
 /* Glyph mode. */
-enum pokiUiGlyphMode {
-    POKI_UI_GLYPH_ASCII = 0,
-    POKI_UI_GLYPH_UTF8 = 1
-};
+enum pokiUiGlyphMode { POKI_UI_GLYPH_ASCII = 0, POKI_UI_GLYPH_UTF8 = 1 };
 
 typedef struct pokiUi {
     int color_mode;
@@ -45,18 +42,18 @@ POKI_API void pokiUiSetGlyphMode(pokiUi *ui, int mode);
 
 /* Render a status message into out: [ok] / [info] / [warn] / [error] / [ask]. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiUiRenderMsg(const pokiUi *ui, pokiVstr *out,
-                                                      const char *kind, const char *text);
+                                                     const char *kind, const char *text);
 
 /* Render a simple aligned two-column table. Rows is array of 2*row_count strings. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiUiRenderTable(const pokiUi *ui, pokiVstr *out,
-                                                        const char *const *rows, size_t row_count);
+                                                       const char *const *rows, size_t row_count);
 
 /* Render a spinner frame. frame is an incrementing counter. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiUiRenderSpinner(const pokiUi *ui, pokiVstr *out,
-                                                          unsigned frame, const char *text);
+                                                         unsigned frame, const char *text);
 
 /* Render a boxed block (for future approvals/messages). */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiUiRenderBox(const pokiUi *ui, pokiVstr *out,
-                                                      const char *title, const char *body);
+                                                     const char *title, const char *body);
 
 #endif /* POKI_UI_H */

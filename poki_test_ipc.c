@@ -21,12 +21,18 @@ static int test_encode_decode(void) {
 }
 
 static int test_decode_bad(void) {
-    unsigned char buf[POKI_IPC_HEADER_LEN] = {'X','K',1,1,0,0,0,0};
+    unsigned char buf[POKI_IPC_HEADER_LEN] = {'X', 'K', 1, 1, 0, 0, 0, 0};
     pokiIpcFrame f;
     ASSERT_EQ(pokiIpcDecode(buf, sizeof(buf), &f), POKI_EPARSE);
-    buf[0] = 'P'; buf[1] = 'K'; buf[2] = 9;
+    buf[0] = 'P';
+    buf[1] = 'K';
+    buf[2] = 9;
     ASSERT_EQ(pokiIpcDecode(buf, sizeof(buf), &f), POKI_EPARSE);
-    buf[2] = 1; buf[4] = 0xff; buf[5] = 0xff; buf[6] = 0xff; buf[7] = 0xff;
+    buf[2] = 1;
+    buf[4] = 0xff;
+    buf[5] = 0xff;
+    buf[6] = 0xff;
+    buf[7] = 0xff;
     ASSERT_EQ(pokiIpcDecode(buf, sizeof(buf), &f), POKI_EPARSE);
     return 0;
 }

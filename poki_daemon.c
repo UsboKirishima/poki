@@ -108,7 +108,10 @@ static void sdNotifyReady(void) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     len = strlen(sock);
-    if (len >= sizeof(addr.sun_path)) { close(fd); return; }
+    if (len >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
     memcpy(addr.sun_path, sock, len + 1);
     (void)sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&addr, sizeof(addr));
     close(fd);
@@ -126,7 +129,10 @@ static void sdNotifyStopping(void) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     len = strlen(sock);
-    if (len >= sizeof(addr.sun_path)) { close(fd); return; }
+    if (len >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
     memcpy(addr.sun_path, sock, len + 1);
     (void)sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&addr, sizeof(addr));
     close(fd);
@@ -300,7 +306,8 @@ int main(int argc, char **argv) {
         pokiLogWarn("daemon", "signalfd setup failed; signals may not be handled cleanly");
     }
 
-    pokiLogInfo("daemon", "pokid %s ready (state=%s socket=%s)", pokiVersion(), stateName(d.state), d.socket_path);
+    pokiLogInfo("daemon", "pokid %s ready (state=%s socket=%s)", pokiVersion(), stateName(d.state),
+                d.socket_path);
     sdNotifyReady();
     {
         int lrc = pokiEvLoopRun(d.loop);

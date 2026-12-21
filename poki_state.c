@@ -9,9 +9,12 @@
 
 const char *pokiStateName(int state) {
     switch (state) {
-        case POKI_STATE_IDLE: return "IDLE";
-        case POKI_STATE_MUTED: return "MUTED";
-        default: return "UNKNOWN";
+        case POKI_STATE_IDLE:
+            return "IDLE";
+        case POKI_STATE_MUTED:
+            return "MUTED";
+        default:
+            return "UNKNOWN";
     }
 }
 
@@ -22,18 +25,32 @@ int pokiStateTransition(int *state, int *running, int event) {
     switch (*state) {
         case POKI_STATE_IDLE:
             switch (event) {
-                case POKI_EVENT_MUTE: next = POKI_STATE_MUTED; break;
-                case POKI_EVENT_UNMUTE: next = POKI_STATE_IDLE; break;
-                case POKI_EVENT_SHUTDOWN: *running = 0; return POKI_OK;
-                default: return POKI_EINVAL;
+                case POKI_EVENT_MUTE:
+                    next = POKI_STATE_MUTED;
+                    break;
+                case POKI_EVENT_UNMUTE:
+                    next = POKI_STATE_IDLE;
+                    break;
+                case POKI_EVENT_SHUTDOWN:
+                    *running = 0;
+                    return POKI_OK;
+                default:
+                    return POKI_EINVAL;
             }
             break;
         case POKI_STATE_MUTED:
             switch (event) {
-                case POKI_EVENT_MUTE: next = POKI_STATE_MUTED; break;
-                case POKI_EVENT_UNMUTE: next = POKI_STATE_IDLE; break;
-                case POKI_EVENT_SHUTDOWN: *running = 0; return POKI_OK;
-                default: return POKI_EINVAL;
+                case POKI_EVENT_MUTE:
+                    next = POKI_STATE_MUTED;
+                    break;
+                case POKI_EVENT_UNMUTE:
+                    next = POKI_STATE_IDLE;
+                    break;
+                case POKI_EVENT_SHUTDOWN:
+                    *running = 0;
+                    return POKI_OK;
+                default:
+                    return POKI_EINVAL;
             }
             break;
         default:

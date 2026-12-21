@@ -32,7 +32,8 @@ static void trim(char *s) {
     char *start = s;
     char *end = NULL;
     size_t len = 0;
-    while (*start && isspace((unsigned char)*start)) start++;
+    while (*start && isspace((unsigned char)*start))
+        start++;
     if (start != s) memmove(s, start, strlen(start) + 1);
     len = strlen(s);
     if (len == 0) return;
@@ -82,14 +83,16 @@ static int parseLine(pokiConfig *cfg, char *line, int line_no, const char *name)
     if (*p == '\0' || *p == '#') return POKI_OK;
 
     key = p;
-    while (*p && !isspace((unsigned char)*p)) p++;
+    while (*p && !isspace((unsigned char)*p))
+        p++;
     if (*p == '\0') {
         fprintf(stderr, "%s:%d: missing value for key '%s' (hint: use 'key value')\n",
                 name ? name : "(config)", line_no, key);
         return POKI_EPARSE;
     }
     *p++ = '\0';
-    while (*p && isspace((unsigned char)*p)) p++;
+    while (*p && isspace((unsigned char)*p))
+        p++;
     value = p;
     trim(value);
     if (*value == '\0') {
@@ -104,23 +107,30 @@ static int parseLine(pokiConfig *cfg, char *line, int line_no, const char *name)
         char *pkey = NULL;
         char *pval = NULL;
         char *q = prov;
-        while (*q && !isspace((unsigned char)*q)) q++;
+        while (*q && !isspace((unsigned char)*q))
+            q++;
         if (*q == '\0') {
-            fprintf(stderr, "%s:%d: provider line missing key/value (hint: provider <name> <key> <value>)\n",
-                    name ? name : "(config)", line_no);
+            fprintf(
+                stderr,
+                "%s:%d: provider line missing key/value (hint: provider <name> <key> <value>)\n",
+                name ? name : "(config)", line_no);
             return POKI_EPARSE;
         }
         *q++ = '\0';
-        while (*q && isspace((unsigned char)*q)) q++;
+        while (*q && isspace((unsigned char)*q))
+            q++;
         pkey = q;
-        while (*q && !isspace((unsigned char)*q)) q++;
+        while (*q && !isspace((unsigned char)*q))
+            q++;
         if (*q == '\0') {
-            fprintf(stderr, "%s:%d: provider line missing value (hint: provider <name> <key> <value>)\n",
+            fprintf(stderr,
+                    "%s:%d: provider line missing value (hint: provider <name> <key> <value>)\n",
                     name ? name : "(config)", line_no);
             return POKI_EPARSE;
         }
         *q++ = '\0';
-        while (*q && isspace((unsigned char)*q)) q++;
+        while (*q && isspace((unsigned char)*q))
+            q++;
         pval = q;
         trim(pval);
         if (*prov == '\0' || *pkey == '\0' || *pval == '\0') {
@@ -180,7 +190,8 @@ int pokiConfigLoad(pokiConfig *cfg, const char *path) {
     snprintf(cfg->path, sizeof(cfg->path), "%s", path);
 
     if (stat(path, &st) != 0) {
-        fprintf(stderr, "%s: cannot stat config: %s (hint: check path exists)\n", path, strerror(errno));
+        fprintf(stderr, "%s: cannot stat config: %s (hint: check path exists)\n", path,
+                strerror(errno));
         return POKI_EIO;
     }
     if (!S_ISREG(st.st_mode)) {
@@ -209,10 +220,11 @@ int pokiConfigLoad(pokiConfig *cfg, const char *path) {
 
     if (configHasSecrets(cfg)) {
         if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
-            fprintf(stderr,
-                    "%s: config contains secret-bearing keys but is group/world accessible (mode %o). "
-                    "Fix with: chmod 600 %s\n",
-                    path, (unsigned int)(st.st_mode & 0777), path);
+            fprintf(
+                stderr,
+                "%s: config contains secret-bearing keys but is group/world accessible (mode %o). "
+                "Fix with: chmod 600 %s\n",
+                path, (unsigned int)(st.st_mode & 0777), path);
             return POKI_EPERM;
         }
     }
@@ -253,11 +265,13 @@ int pokiConfigGetBool(const pokiConfig *cfg, const char *key, int *out) {
     int rc = pokiConfigGetString(cfg, key, &s);
     if (rc != POKI_OK) return rc;
     if (out == NULL) return POKI_EINVAL;
-    if (strcmp(s, "1") == 0 || strcmp(s, "yes") == 0 || strcmp(s, "true") == 0 || strcmp(s, "on") == 0) {
+    if (strcmp(s, "1") == 0 || strcmp(s, "yes") == 0 || strcmp(s, "true") == 0 ||
+        strcmp(s, "on") == 0) {
         *out = 1;
         return POKI_OK;
     }
-    if (strcmp(s, "0") == 0 || strcmp(s, "no") == 0 || strcmp(s, "false") == 0 || strcmp(s, "off") == 0) {
+    if (strcmp(s, "0") == 0 || strcmp(s, "no") == 0 || strcmp(s, "false") == 0 ||
+        strcmp(s, "off") == 0) {
         *out = 0;
         return POKI_OK;
     }

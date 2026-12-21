@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 /* Event flags. */
-#define POKI_EV_READ  0x01
+#define POKI_EV_READ 0x01
 #define POKI_EV_WRITE 0x02
 
 typedef struct pokiEvLoop pokiEvLoop;
@@ -27,7 +27,7 @@ POKI_API void pokiEvLoopFree(pokiEvLoop *loop);
 
 /* Register/unregister fd handler. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiEvLoopAddFd(pokiEvLoop *loop, int fd, unsigned events,
-                                                      pokiEvFileFn fn, void *user);
+                                                     pokiEvFileFn fn, void *user);
 POKI_API int pokiEvLoopDelFd(pokiEvLoop *loop, int fd);
 
 /* Add one-shot timer in milliseconds from now. Returns timer id >= 0. */

@@ -274,7 +274,8 @@ int pokiEvLoopCreateSignalFd(const int *signals, size_t count) {
     size_t i = 0;
     if (signals == NULL || count == 0) return -1;
     sigemptyset(&mask);
-    for (i = 0; i < count; i++) sigaddset(&mask, signals[i]);
+    for (i = 0; i < count; i++)
+        sigaddset(&mask, signals[i]);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
     fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     return fd;

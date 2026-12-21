@@ -50,13 +50,12 @@ typedef struct pokiIpcFrame {
 
 /* Encode frame into buf. Returns POKI_OK or error. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcEncode(uint8_t cmd, const void *payload,
-                                                    uint32_t payload_len,
-                                                    unsigned char *buf, size_t buf_size,
-                                                    size_t *out_len);
+                                                   uint32_t payload_len, unsigned char *buf,
+                                                   size_t buf_size, size_t *out_len);
 
 /* Decode frame from buf. Returns POKI_OK or error. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcDecode(const unsigned char *buf, size_t len,
-                                                    pokiIpcFrame *out);
+                                                   pokiIpcFrame *out);
 
 /* Write default socket path into caller-provided buf and return buf (or NULL). */
 POKI_API const char *pokiIpcDefaultSocketPath(char *buf, size_t buf_size);
@@ -74,8 +73,8 @@ POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcAccept(int listen_fd, uid_t expected
 POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcConnect(const char *path, int *out_fd);
 
 /* Send/receive a full frame (blocking fd). */
-POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcSendFrame(int fd, uint8_t cmd,
-                                                       const void *payload, uint32_t payload_len);
+POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcSendFrame(int fd, uint8_t cmd, const void *payload,
+                                                      uint32_t payload_len);
 POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcRecvFrame(int fd, pokiIpcFrame *out);
 
 /* Close fd if >= 0. */

@@ -55,7 +55,9 @@ static void printMsg(pokiUi *ui, int json, const char *kind, const char *text) {
     pokiVstrFree(&out);
 }
 
-static const char *yesno(int v) { return v ? "yes" : "no"; }
+static const char *yesno(int v) {
+    return v ? "yes" : "no";
+}
 
 static int cmdDoctor(const char *socket_path, int json) {
     pokiUi ui;
@@ -86,19 +88,28 @@ static int cmdDoctor(const char *socket_path, int json) {
     /* sandbox probe: no_new_privs can be set; report as available on Linux */
     no_new_privs = 1;
 
-    rows[0] = "runtime_dir"; rows[1] = has_runtime ? "ok" : "missing (will be created by pokid)";
-    rows[2] = "socket"; rows[3] = socket_ok ? "present" : "not found";
-    rows[4] = "daemon"; rows[5] = daemon_ok ? "reachable" : "not reachable (start with: ./build/pokid)";
-    rows[6] = "config"; rows[7] = "not provided (use --config PATH with pokid)";
-    rows[8] = "dbus_session"; rows[9] = dbus ? "present" : "not present (optional)";
-    rows[10] = "sandbox.no_new_privs"; rows[11] = yesno(no_new_privs);
-    rows[12] = "sandbox.landlock"; rows[13] = "unknown (kernel-dependent)";
-    rows[14] = "sandbox.seccomp"; rows[15] = "unknown (kernel-dependent)";
+    rows[0] = "runtime_dir";
+    rows[1] = has_runtime ? "ok" : "missing (will be created by pokid)";
+    rows[2] = "socket";
+    rows[3] = socket_ok ? "present" : "not found";
+    rows[4] = "daemon";
+    rows[5] = daemon_ok ? "reachable" : "not reachable (start with: ./build/pokid)";
+    rows[6] = "config";
+    rows[7] = "not provided (use --config PATH with pokid)";
+    rows[8] = "dbus_session";
+    rows[9] = dbus ? "present" : "not present (optional)";
+    rows[10] = "sandbox.no_new_privs";
+    rows[11] = yesno(no_new_privs);
+    rows[12] = "sandbox.landlock";
+    rows[13] = "unknown (kernel-dependent)";
+    rows[14] = "sandbox.seccomp";
+    rows[15] = "unknown (kernel-dependent)";
 
     if (!daemon_ok) ok = 0;
 
     if (json) {
-        printf("{\"doctor\":{\"runtime_dir\":\"%s\",\"socket\":\"%s\",\"daemon\":\"%s\",\"dbus\":%s}}\n",
+        printf("{\"doctor\":{\"runtime_dir\":\"%s\",\"socket\":\"%s\",\"daemon\":\"%s\",\"dbus\":%"
+               "s}}\n",
                rows[1], rows[3], rows[5], dbus ? "true" : "false");
     } else {
         int trc = pokiUiRenderTable(&ui, &out, rows, 8);
@@ -106,7 +117,8 @@ static int cmdDoctor(const char *socket_path, int json) {
         if (!ok) {
             int urc;
             pokiVstrClear(&out);
-            urc = pokiUiRenderMsg(&ui, &out, "warn", "Daemon not reachable. Start it with: ./build/pokid");
+            urc = pokiUiRenderMsg(&ui, &out, "warn",
+                                  "Daemon not reachable. Start it with: ./build/pokid");
             if (urc == POKI_OK) fputs(pokiVstrCStr(&out), stdout);
         } else {
             int urc;
@@ -133,15 +145,30 @@ int main(int argc, char **argv) {
     pokiIpcDefaultSocketPath(socket_path, sizeof(socket_path));
 
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(prog); return 0; }
-        if (strcmp(argv[i], "--version") == 0) { printf("poki %s\n", pokiVersion()); return 0; }
-        if (strcmp(argv[i], "--json") == 0) { json = 1; continue; }
-        if (cmd == NULL) { cmd = argv[i]; continue; }
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            usage(prog);
+            return 0;
+        }
+        if (strcmp(argv[i], "--version") == 0) {
+            printf("poki %s\n", pokiVersion());
+            return 0;
+        }
+        if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+            continue;
+        }
+        if (cmd == NULL) {
+            cmd = argv[i];
+            continue;
+        }
         fprintf(stderr, "%s: unknown argument: %s\n", prog, argv[i]);
         return 2;
     }
 
-    if (cmd == NULL) { usage(prog); return 0; }
+    if (cmd == NULL) {
+        usage(prog);
+        return 0;
+    }
 
     if (strcmp(cmd, "ping") == 0) ipc_cmd = POKI_IPC_CMD_PING;
     else if (strcmp(cmd, "status") == 0) ipc_cmd = POKI_IPC_CMD_STATUS;
@@ -157,7 +184,8 @@ int main(int argc, char **argv) {
         int rc = sendSimple(socket_path, ipc_cmd, &resp);
         if (rc != POKI_OK) {
             char msg[sizeof(socket_path) + 64];
-            snprintf(msg, sizeof(msg), "daemon not reachable at %s (start with: ./build/pokid)", socket_path);
+            snprintf(msg, sizeof(msg), "daemon not reachable at %s (start with: ./build/pokid)",
+                     socket_path);
             printMsg(&ui, json, "error", msg);
             return 1;
         }

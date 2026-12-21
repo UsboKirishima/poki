@@ -49,25 +49,19 @@ POKI_API void pokiConfigInit(pokiConfig *cfg);
 POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigLoad(pokiConfig *cfg, const char *path);
 
 /* Parse config from an in-memory string (used by tests/fuzz). */
-POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigParseString(pokiConfig *cfg,
-                                                           const char *text,
+POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigParseString(pokiConfig *cfg, const char *text,
                                                            const char *name);
 
 /* Get raw string value. Returns POKI_OK or POKI_ENOTFOUND. */
-POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetString(const pokiConfig *cfg,
-                                                         const char *key,
+POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetString(const pokiConfig *cfg, const char *key,
                                                          const char **out);
 
 /* Get integer with range validation [min, max]. */
-POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetInt(const pokiConfig *cfg,
-                                                      const char *key,
-                                                      int min,
-                                                      int max,
-                                                      int *out);
+POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetInt(const pokiConfig *cfg, const char *key,
+                                                      int min, int max, int *out);
 
 /* Get boolean (yes/no/true/false/1/0/on/off). */
-POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetBool(const pokiConfig *cfg,
-                                                       const char *key,
+POKI_API POKI_WARN_UNUSED_RESULT int pokiConfigGetBool(const pokiConfig *cfg, const char *key,
                                                        int *out);
 
 /* Return 1 if key looks secret-bearing (token/key/password/secret). */

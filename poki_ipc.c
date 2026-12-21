@@ -28,8 +28,8 @@ static void writeU32BE(unsigned char *p, uint32_t v) {
     p[3] = (unsigned char)(v & 0xff);
 }
 
-int pokiIpcEncode(uint8_t cmd, const void *payload, uint32_t payload_len,
-                  unsigned char *buf, size_t buf_size, size_t *out_len) {
+int pokiIpcEncode(uint8_t cmd, const void *payload, uint32_t payload_len, unsigned char *buf,
+                  size_t buf_size, size_t *out_len) {
     if (buf == NULL || out_len == NULL) return POKI_EINVAL;
     if (payload_len > POKI_IPC_MAX_PAYLOAD) return POKI_EINVAL;
     if (payload_len > 0 && payload == NULL) return POKI_EINVAL;
@@ -115,11 +115,25 @@ int pokiIpcListen(const char *path, uid_t uid, int *out_fd) {
     unlink(path);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return POKI_EIO;
-    if (setSockPath(&addr, path) != POKI_OK) { close(fd); return POKI_EINVAL; }
+    if (setSockPath(&addr, path) != POKI_OK) {
+        close(fd);
+        return POKI_EINVAL;
+    }
     umask(077); /* ensure socket is created with restrictive mode */
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return POKI_EIO; }
-    if (chmod(path, 0600) != 0) { close(fd); unlink(path); return POKI_EIO; }
-    if (listen(fd, 16) != 0) { close(fd); unlink(path); return POKI_EIO; }
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return POKI_EIO;
+    }
+    if (chmod(path, 0600) != 0) {
+        close(fd);
+        unlink(path);
+        return POKI_EIO;
+    }
+    if (listen(fd, 16) != 0) {
+        close(fd);
+        unlink(path);
+        return POKI_EIO;
+    }
     *out_fd = fd;
     return POKI_OK;
 }
@@ -151,7 +165,10 @@ int pokiIpcConnect(const char *path, int *out_fd) {
     *out_fd = -1;
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return POKI_EIO;
-    if (setSockPath(&addr, path) != POKI_OK) { close(fd); return POKI_EINVAL; }
+    if (setSockPath(&addr, path) != POKI_OK) {
+        close(fd);
+        return POKI_EINVAL;
+    }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return POKI_EIO;

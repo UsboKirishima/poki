@@ -118,26 +118,37 @@ int pokiUiRenderBox(const pokiUi *ui, pokiVstr *out, const char *title, const ch
     size_t blen = body ? strlen(body) : 0;
     size_t i = 0;
     int rc = POKI_OK;
-    (void)tr; (void)bl; (void)br;
+    (void)tr;
+    (void)bl;
+    (void)br;
     width = tlen > blen ? tlen : blen;
     if (width < 20) width = 20;
     rc = pokiVstrAppendFmt(out, "%s", tl);
     if (rc != POKI_OK) return rc;
-    for (i = 0; i < width + 2; i++) { rc = pokiVstrAppend(out, h); if (rc != POKI_OK) return rc; }
+    for (i = 0; i < width + 2; i++) {
+        rc = pokiVstrAppend(out, h);
+        if (rc != POKI_OK) return rc;
+    }
     rc = pokiVstrAppendFmt(out, "+\n");
     if (rc != POKI_OK) return rc;
     rc = pokiVstrAppendFmt(out, "%s %-*s %s\n", v, (int)width, title ? title : "", v);
     if (rc != POKI_OK) return rc;
     rc = pokiVstrAppendFmt(out, "%s", tl);
     if (rc != POKI_OK) return rc;
-    for (i = 0; i < width + 2; i++) { rc = pokiVstrAppend(out, h); if (rc != POKI_OK) return rc; }
+    for (i = 0; i < width + 2; i++) {
+        rc = pokiVstrAppend(out, h);
+        if (rc != POKI_OK) return rc;
+    }
     rc = pokiVstrAppendFmt(out, "+\n");
     if (rc != POKI_OK) return rc;
     rc = pokiVstrAppendFmt(out, "%s %-*s %s\n", v, (int)width, body ? body : "", v);
     if (rc != POKI_OK) return rc;
     rc = pokiVstrAppendFmt(out, "%s", tl);
     if (rc != POKI_OK) return rc;
-    for (i = 0; i < width + 2; i++) { rc = pokiVstrAppend(out, h); if (rc != POKI_OK) return rc; }
+    for (i = 0; i < width + 2; i++) {
+        rc = pokiVstrAppend(out, h);
+        if (rc != POKI_OK) return rc;
+    }
     rc = pokiVstrAppendFmt(out, "+\n");
     return rc;
 }
