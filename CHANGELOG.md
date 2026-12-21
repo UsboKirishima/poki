@@ -19,6 +19,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - Phase 2 audio capture and VAD:
   - `poki_audio`/`poki_pcm`: canonical 16 kHz mono S16LE format plus streaming PCM format, channel, and sample-rate conversion.
   - `poki_vad`: deterministic energy-based voice activity detector with adaptive noise floor, calibration, minimum speech duration, and hangover.
+  - Audio backends: `pokiAudioOpen`/`Start`/`Stop`/`Close` abstraction, always-available deterministic `fake` file backend, and optional ALSA capture backend enabled with `WITH_ALSA=1`.
 
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.

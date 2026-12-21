@@ -20,7 +20,19 @@ endif
 WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wformat=2 \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wundef -Wcast-align \
 	-Wnull-dereference -Wdouble-promotion -Wwrite-strings
-BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden
+WITH_ALSA ?= 0
+# ALSA is an optional platform backend. Core builds with no external
+# libraries; WITH_ALSA=1 links libasound and registers the "alsa" backend.
+ALSA_CFLAGS :=
+ALSA_LIBS :=
+ifeq ($(WITH_ALSA),1)
+ALSA_CFLAGS := $(shell pkg-config --cflags alsa 2>/dev/null)
+ALSA_LIBS := $(shell pkg-config --libs alsa 2>/dev/null || echo -lasound)
+endif
+BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden $(ALSA_CFLAGS)
+ifeq ($(WITH_ALSA),1)
+BASE_CFLAGS += -DPOKI_WITH_ALSA=1
+endif
 HARDEN_CFLAGS := -fstack-protector-strong -fPIE -fno-strict-overflow
 HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now,-z,noexecstack
 
@@ -47,8 +59,11 @@ LDFLAGS := -fsanitize=thread
 endif
 
 LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c \
-	poki_evloop.c poki_ui.c poki_ipc.c poki_state.c poki_audio.c poki_pcm.c \
-	poki_vad.c
+	poki_evloop.c poki_ui.c poki_ipc.c poki_state.c poki_audio.c poki_audio_fake.c \
+	poki_pcm.c poki_vad.c
+ifeq ($(WITH_ALSA),1)
+LIB_SRCS += poki_audio_alsa.c
+endif
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
@@ -57,9 +72,9 @@ DAEMON := $(BIN_DIR)/pokid
 CLI := $(BIN_DIR)/poki
 TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c \
 	poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
-	poki_test_pcm.c poki_test_vad.c
+	poki_test_pcm.c poki_test_vad.c poki_test_audio.c
 TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
-LDLIBS := -lm -lpthread
+LDLIBS := -lm -lpthread $(ALSA_LIBS)
 
 .PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
@@ -112,7 +127,7 @@ _tsan: dirs $(LIB) $(TEST_BINS)
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_audio.h poki_pcm.h poki_vad.h poki_test.h'; \
+	@files='$(LIB_SRCS) poki_audio_alsa.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_test.h'; \
 	  clang-format --dry-run --Werror $$files
 lint:
 	@echo "== lint =="
