@@ -30,6 +30,13 @@ static void onInterrupt(int sig) {
     g_interrupt = 1;
 }
 
+/* =============================================================================
+ * Usage and IPC helpers
+ * ==========================================================================*/
+
+/* Print command-line help text to stdout.
+ *
+ * Arguments:  prog is argv[0] executable name. */
 static void usage(const char *prog) {
     printf("Usage: %s [--json] <command>\n", prog);
     printf("\n");
@@ -47,6 +54,14 @@ static void usage(const char *prog) {
     printf("  --json      Machine-readable output\n");
 }
 
+/* Connect to `path`, send one empty-payload IPC command, and read the reply.
+ *
+ * Opens and closes a short-lived socket per invocation so the CLI stays
+ * stateless.
+ *
+ * Arguments:  path is daemon Unix socket path; cmd is enum pokiIpcCmd; out
+ *             receives the decoded response frame.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EPARSE, or POKI_EIO. */
 static int sendSimple(const char *path, uint8_t cmd, pokiIpcFrame *out) {
     int fd = -1;
     int rc = pokiIpcConnect(path, &fd);
@@ -57,6 +72,14 @@ static int sendSimple(const char *path, uint8_t cmd, pokiIpcFrame *out) {
     return rc;
 }
 
+/* =============================================================================
+ * Output helpers
+ * ==========================================================================*/
+
+/* Emit one status message either as JSON or rendered through poki_ui.
+ *
+ * Arguments:  ui configures terminal styling; json selects JSON output when 1;
+ *             kind is status tag ("ok", "warn", "error"); text is message. */
 static void printMsg(pokiUi *ui, int json, const char *kind, const char *text) {
     pokiVstr out;
     pokiVstrInit(&out);
@@ -68,6 +91,7 @@ static void printMsg(pokiUi *ui, int json, const char *kind, const char *text) {
     pokiVstrFree(&out);
 }
 
+/* Convert a boolean int (0/non-zero) into "no" or "yes". */
 static const char *yesno(int v) {
     return v ? "yes" : "no";
 }
@@ -145,6 +169,18 @@ static int cmdListen(const char *socket_path, int json) {
     }
 }
 
+/* =============================================================================
+ * Commands
+ * ==========================================================================*/
+
+/* Run minimal local environment checks and print a report table or JSON.
+ *
+ * Checks runtime directory existence, socket accessibility, daemon liveness,
+ * D-Bus session presence, and placeholder sandbox indicators with fix hints.
+ *
+ * Arguments:  socket_path is the expected daemon Unix socket; json selects
+ *             machine-readable output when 1.
+ * Returns:    0 if pokid is reachable, 1 otherwise. */
 static int cmdDoctor(const char *socket_path, int json) {
     pokiUi ui;
     pokiVstr out;
@@ -217,6 +253,13 @@ static int cmdDoctor(const char *socket_path, int json) {
     return ok ? 0 : 1;
 }
 
+/* =============================================================================
+ * Entry point
+ * ==========================================================================*/
+
+/* Parse CLI flags, dispatch the requested subcommand, and render output.
+ *
+ * Returns:    0 on success, 1 on daemon/IPC failure, 2 on invalid arguments. */
 int main(int argc, char **argv) {
     int i = 1;
     int json = 0;

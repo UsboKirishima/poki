@@ -17,10 +17,21 @@
 #include <unistd.h>
 #include <stdlib.h>
 
+/* =============================================================================
+ * Endianness helpers
+ * ==========================================================================*/
+
+/* Read an unsigned 32-bit big-endian integer from 4 bytes at `p`.
+ *
+ * Arguments:  p points to at least 4 readable bytes.
+ * Returns:    decoded host-order uint32_t. */
 static uint32_t readU32BE(const unsigned char *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* Write `v` as an unsigned 32-bit big-endian integer into 4 bytes at `p`.
+ *
+ * Arguments:  p points to at least 4 writable bytes; v is value to encode. */
 static void writeU32BE(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)((v >> 24) & 0xff);
     p[1] = (unsigned char)((v >> 16) & 0xff);
@@ -28,6 +39,16 @@ static void writeU32BE(unsigned char *p, uint32_t v) {
     p[3] = (unsigned char)(v & 0xff);
 }
 
+/* =============================================================================
+ * Wire encoding / decoding
+ * ==========================================================================*/
+
+/* Encode an IPC frame (8-byte header + payload) into caller buffer `buf`.
+ *
+ * Arguments:  cmd is opcode; payload holds `payload_len` bytes (NULL allowed
+ *             only if payload_len == 0); buf has `buf_size` bytes; out_len
+ *             receives the total encoded frame size.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_EFULL. */
 int pokiIpcEncode(uint8_t cmd, const void *payload, uint32_t payload_len, unsigned char *buf,
                   size_t buf_size, size_t *out_len) {
     if (buf == NULL || out_len == NULL) return POKI_EINVAL;
@@ -45,6 +66,13 @@ int pokiIpcEncode(uint8_t cmd, const void *payload, uint32_t payload_len, unsign
     return POKI_OK;
 }
 
+/* Validate and decode a raw IPC frame from `buf` into `*out`.
+ *
+ * Always NUL-terminates `out->payload` so callers can safely inspect text
+ * responses as C strings.
+ *
+ * Arguments:  buf holds `len` raw bytes; out receives decoded frame.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_EPARSE (bad header or truncation). */
 int pokiIpcDecode(const unsigned char *buf, size_t len, pokiIpcFrame *out) {
     uint32_t payload_len = 0;
     if (buf == NULL || out == NULL) return POKI_EINVAL;
@@ -65,6 +93,17 @@ int pokiIpcDecode(const unsigned char *buf, size_t len, pokiIpcFrame *out) {
     return POKI_OK;
 }
 
+/* =============================================================================
+ * Socket path and runtime directory
+ * ==========================================================================*/
+
+/* Format the default Unix socket path into caller buffer `buf`.
+ *
+ * Uses `$XDG_RUNTIME_DIR/poki/pokid.sock`, falling back to `/tmp/poki/...`
+ * when XDG_RUNTIME_DIR is unset or empty.
+ *
+ * Arguments:  buf receives the path; buf_size is buffer capacity in bytes.
+ * Returns:    `buf`, or NULL if buf is NULL or buf_size == 0. */
 const char *pokiIpcDefaultSocketPath(char *buf, size_t buf_size) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (buf == NULL || buf_size == 0) return NULL;
@@ -73,6 +112,11 @@ const char *pokiIpcDefaultSocketPath(char *buf, size_t buf_size) {
     return buf;
 }
 
+/* Create `dir` (if missing) and verify it is a mode-0700 dir owned by `uid`.
+ *
+ * Arguments:  dir is directory path; uid is the required owner UID.
+ * Returns:    POKI_OK, POKI_EINVAL (not a dir), POKI_EPERM (wrong owner), or
+ *             POKI_EIO (mkdir/stat/chmod failed). */
 int pokiIpcEnsureRuntimeDir(const char *dir, uid_t uid) {
     struct stat st;
     if (dir == NULL) return POKI_EINVAL;
@@ -88,6 +132,10 @@ int pokiIpcEnsureRuntimeDir(const char *dir, uid_t uid) {
     return POKI_OK;
 }
 
+/* Populate a sockaddr_un with `path`, rejecting paths that would truncate.
+ *
+ * Arguments:  addr receives initialized sockaddr_un; path is NUL-terminated.
+ * Returns:    POKI_OK or POKI_EINVAL. */
 static int setSockPath(struct sockaddr_un *addr, const char *path) {
     size_t len = 0;
     if (addr == NULL || path == NULL) return POKI_EINVAL;
@@ -99,6 +147,18 @@ static int setSockPath(struct sockaddr_un *addr, const char *path) {
     return POKI_OK;
 }
 
+/* =============================================================================
+ * Connection setup
+ * ==========================================================================*/
+
+/* Ensure parent runtime dir is secure, bind Unix socket (0600), and listen.
+ *
+ * Sets umask(077) before bind() and explicitly chmods to 0600 so the socket is
+ * never briefly accessible to other local users (threat T3).
+ *
+ * Arguments:  path is socket path; uid owns runtime dir; out_fd gets fd.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EPERM, or POKI_EIO.
+ * Ownership:  caller owns *out_fd and should unlink `path` on exit. */
 int pokiIpcListen(const char *path, uid_t uid, int *out_fd) {
     int fd = -1;
     struct sockaddr_un addr;
@@ -138,6 +198,11 @@ int pokiIpcListen(const char *path, uid_t uid, int *out_fd) {
     return POKI_OK;
 }
 
+/* Accept one client socket and verify its kernel-reported UID via SO_PEERCRED.
+ *
+ * Arguments:  listen_fd is server fd; expected_uid is required peer UID;
+ *             out_fd receives accepted CLOEXEC client fd (-1 on error).
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EPERM (wrong UID), or POKI_EIO. */
 int pokiIpcAccept(int listen_fd, uid_t expected_uid, int *out_fd) {
     int fd = -1;
     struct ucred cred;
@@ -158,6 +223,10 @@ int pokiIpcAccept(int listen_fd, uid_t expected_uid, int *out_fd) {
     return POKI_OK;
 }
 
+/* Open a CLOEXEC Unix stream socket and connect to `path`.
+ *
+ * Arguments:  path is daemon socket path; out_fd receives fd (-1 on error).
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_EIO. */
 int pokiIpcConnect(const char *path, int *out_fd) {
     int fd = -1;
     struct sockaddr_un addr;
@@ -195,6 +264,10 @@ static int writeFull(int fd, const void *buf, size_t len) {
     return POKI_OK;
 }
 
+/* Read exactly `len` bytes from `fd` into `buf`, retrying on EINTR/short read.
+ *
+ * Arguments:  fd is readable descriptor; buf has capacity `len`.
+ * Returns:    POKI_OK, or POKI_EIO on EOF/read error. */
 static int readFull(int fd, void *buf, size_t len) {
     unsigned char *p = (unsigned char *)buf;
     size_t off = 0;
@@ -210,6 +283,10 @@ static int readFull(int fd, void *buf, size_t len) {
     return POKI_OK;
 }
 
+/* Encode and transmit one complete IPC frame on blocking descriptor `fd`.
+ *
+ * Arguments:  fd is connected socket; cmd/payload/payload_len define frame.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_EIO. */
 int pokiIpcSendFrame(int fd, uint8_t cmd, const void *payload, uint32_t payload_len) {
     unsigned char buf[POKI_IPC_HEADER_LEN + POKI_IPC_MAX_PAYLOAD];
     size_t out_len = 0;
@@ -218,6 +295,13 @@ int pokiIpcSendFrame(int fd, uint8_t cmd, const void *payload, uint32_t payload_
     return writeFull(fd, buf, out_len);
 }
 
+/* Receive, validate, and decode one complete IPC frame from blocking `fd`.
+ *
+ * Validates magic, version, and payload length before reading payload bytes so
+ * a hostile peer cannot trigger oversized reads or buffer overruns.
+ *
+ * Arguments:  fd is connected socket; out receives decoded frame.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EPARSE, or POKI_EIO. */
 int pokiIpcRecvFrame(int fd, pokiIpcFrame *out) {
     unsigned char header[POKI_IPC_HEADER_LEN];
     unsigned char buf[POKI_IPC_HEADER_LEN + POKI_IPC_MAX_PAYLOAD];
@@ -239,6 +323,9 @@ int pokiIpcRecvFrame(int fd, pokiIpcFrame *out) {
     return pokiIpcDecode(buf, POKI_IPC_HEADER_LEN + payload_len, out);
 }
 
+/* Close descriptor `fd` if it is non-negative (safe no-op for -1).
+ *
+ * Arguments:  fd is file descriptor or negative sentinel. */
 void pokiIpcCloseFd(int fd) {
     if (fd >= 0) close(fd);
 }

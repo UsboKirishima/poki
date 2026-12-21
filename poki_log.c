@@ -20,19 +20,26 @@
  * Logger state
  * ==========================================================================*/
 
-/* g_log_level is the minimum level emitted. */
+/* g_log_level is the minimum level emitted. Owned by the main thread during
+ * startup/config reloads; values stay within [POKI_LOG_ERROR, POKI_LOG_DEBUG]. */
 static int g_log_level = POKI_LOG_INFO;
 
-/* g_log_fp is the destination stream. Never NULL after init/reset. */
+/* g_log_fp is the destination stream. NULL means default to stderr via logFile().
+ * Caller retains ownership of any FILE* installed via pokiLogSetFile(). */
 static FILE *g_log_fp = NULL;
 
-/* g_log_redact is an optional redaction callback. */
+/* g_log_redact is an optional hook that scrubs sensitive tokens before write.
+ * NULL disables redaction. */
 static pokiLogRedactFn g_log_redact = NULL;
 
-/* Maximum formatted message size. Messages are truncated safely. */
+/* Maximum formatted message size (bytes, including NUL terminator). Larger
+ * messages are truncated by vsnprintf so the logger never allocates. */
 #define POKI_LOG_MAX 1024
 
-/* Return the current output stream, defaulting to stderr. */
+/* Return the active log stream, falling back to stderr when unset.
+ *
+ * Returns:    non-NULL FILE* to write log lines to.
+ * Ownership:  borrowed pointer; caller must not close it. */
 static FILE *logFile(void) {
     if (g_log_fp == NULL) return stderr;
     return g_log_fp;
@@ -42,24 +49,43 @@ static FILE *logFile(void) {
  * Configuration
  * ==========================================================================*/
 
+/* Set the minimum severity emitted by pokiLogv()/pokiLogf().
+ *
+ * Clamps out-of-range values so invalid configuration cannot silence errors or
+ * leave g_log_level outside the documented enum range.
+ *
+ * Arguments:  level is the desired threshold (POKI_LOG_*). */
 void pokiLogSetLevel(int level) {
     if (level < POKI_LOG_ERROR) level = POKI_LOG_ERROR;
     if (level > POKI_LOG_DEBUG) level = POKI_LOG_DEBUG;
     g_log_level = level;
 }
 
+/* Return the current minimum log level threshold (POKI_LOG_*). */
 int pokiLogGetLevel(void) {
     return g_log_level;
 }
 
+/* Redirect log output to `fp`, or reset to stderr when `fp` is NULL.
+ *
+ * Arguments:  fp is a caller-owned open FILE*, or NULL.
+ * Ownership:  the logger borrows `fp` and never closes it. */
 void pokiLogSetFile(FILE *fp) {
     g_log_fp = fp;
 }
 
+/* Install or clear the optional message redaction callback.
+ *
+ * Arguments:  fn is the redaction callback, or NULL to disable redaction. */
 void pokiLogSetRedact(pokiLogRedactFn fn) {
     g_log_redact = fn;
 }
 
+/* Map a numeric POKI_LOG_* severity to its stable lowercase name.
+ *
+ * Arguments:  level is a POKI_LOG_* value.
+ * Returns:    "error", "warn", "info", "debug", or "unknown".
+ * Ownership:  static read-only string; must not be freed. */
 const char *pokiLogLevelName(int level) {
     switch (level) {
         case POKI_LOG_ERROR:
@@ -79,7 +105,17 @@ const char *pokiLogLevelName(int level) {
  * Formatting / emission
  * ==========================================================================*/
 
-/* Emit one formatted log line. */
+/* Format and emit a single log line using a pre-initialized va_list.
+ *
+ * Drops the message immediately when `level > g_log_level` to avoid formatting
+ * work for filtered messages. Formatting happens in fixed stack buffers so
+ * logging never allocates.
+ *
+ * Arguments:  level is the severity (POKI_LOG_*).
+ *             component names the emitting module (NULL becomes "poki").
+ *             fmt is a printf format string (NULL becomes "(null)").
+ *             ap is the argument list matching `fmt`.
+ * Threading:  not real-time safe (uses fprintf); never call in audio callback. */
 void pokiLogv(int level, const char *component, const char *fmt, va_list ap) {
     char msg[POKI_LOG_MAX];
     char redacted[POKI_LOG_MAX];
@@ -107,6 +143,10 @@ void pokiLogv(int level, const char *component, const char *fmt, va_list ap) {
     (void)fprintf(logFile(), "[%s] %s: %s\n", lname, comp, out);
 }
 
+/* Variadic wrapper around pokiLogv().
+ *
+ * Arguments:  level, component, fmt as in pokiLogv(), followed by format args.
+ * Threading:  same constraints as pokiLogv(). */
 void pokiLogf(int level, const char *component, const char *fmt, ...) {
     va_list ap;
 

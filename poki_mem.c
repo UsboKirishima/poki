@@ -35,8 +35,14 @@ static int g_fail_after = -1;
  * It is updated only by this module. */
 static size_t g_live_count = 0;
 
-/* Check whether an allocation should be forced to fail.
- * Returns 1 if the allocation must fail, 0 if it may proceed. */
+/* Check whether fault injection should fail the current allocation attempt.
+ *
+ * When g_fail_after is negative, injection is disabled. When it reaches zero,
+ * every subsequent allocation fails until pokiMemFailReset() is called. When
+ * positive, it counts down once per permitted allocation.
+ *
+ * Returns:    1 if the caller must simulate OOM (return NULL), 0 otherwise.
+ * Threading:  test-only, not thread-safe. */
 static int memShouldFail(void) {
     if (g_fail_after < 0) return 0;
     if (g_fail_after == 0) return 1;
@@ -48,7 +54,14 @@ static int memShouldFail(void) {
  * Allocation API
  * ==========================================================================*/
 
-/* Allocate `size` bytes. */
+/* Allocate `size` uninitialized bytes through the central allocator choke point.
+ *
+ * Arguments:  size is the number of bytes requested. Zero is rejected to avoid
+ *             implementation-defined malloc(0) behavior.
+ * Returns:    pointer to at least `size` bytes, or NULL on size == 0, injected
+ *             fault, or OOM.
+ * Ownership:  caller owns the block and must release it with pokiFree().
+ * Threading:  safe when fault injection and live-count checks are unused. */
 void *pokiMalloc(size_t size) {
     void *ptr = NULL;
 
@@ -59,7 +72,15 @@ void *pokiMalloc(size_t size) {
     return ptr;
 }
 
-/* Allocate zeroed memory for count*size bytes with overflow checking. */
+/* Allocate zero-initialized storage for `count` elements of `size` bytes.
+ *
+ * Performs an explicit overflow check via pokiMulSize() before calling calloc
+ * so callers never rely on libc-specific overflow handling.
+ *
+ * Arguments:  count is the number of elements; size is each element's width.
+ * Returns:    pointer to zeroed storage, or NULL if count/size is 0, count*size
+ *             overflows size_t, fault injection triggers, or OOM.
+ * Ownership:  caller owns the block and must release it with pokiFree(). */
 void *pokiCalloc(size_t count, size_t size) {
     void *ptr = NULL;
     size_t total = 0;
@@ -72,7 +93,16 @@ void *pokiCalloc(size_t count, size_t size) {
     return ptr;
 }
 
-/* Resize allocation. Preserves original pointer on failure. */
+/* Resize an existing allocation (or allocate when `ptr` is NULL).
+ *
+ * Preserves the standard realloc failure contract: when resizing fails, the
+ * original pointer remains valid and g_live_count is unchanged.
+ *
+ * Arguments:  ptr is an allocation from pokiMalloc/Calloc/Realloc, or NULL.
+ *             size is the new byte size; 0 frees ptr and returns NULL.
+ * Returns:    pointer to resized storage, or NULL on failure / size == 0.
+ * Ownership:  on success the caller owns the returned pointer (and must not
+ *             use the old ptr). On failure the caller still owns old ptr. */
 void *pokiRealloc(void *ptr, size_t size) {
     void *next = NULL;
 
@@ -89,14 +119,23 @@ void *pokiRealloc(void *ptr, size_t size) {
     return next;
 }
 
-/* Free memory. NULL is safe. */
+/* Release memory previously obtained from pokiMalloc/Calloc/Realloc.
+ *
+ * Arguments:  ptr may be NULL (no-op).
+ * Ownership:  transfers ownership back to the allocator. Callers should set
+ *             long-lived pointers to NULL after freeing. */
 void pokiFree(void *ptr) {
     if (ptr == NULL) return;
     if (g_live_count > 0) g_live_count--;
     free(ptr);
 }
 
-/* Duplicate a NUL-terminated string. */
+/* Duplicate a NUL-terminated string into a new heap allocation.
+ *
+ * Arguments:  s is the source string; may be NULL.
+ * Returns:    heap copy including NUL terminator, or NULL if s is NULL or OOM.
+ * Ownership:  caller frees the returned string with pokiFree().
+ * Cost:       O(strlen(s)), one allocation. */
 char *pokiStrdup(const char *s) {
     size_t len = 0;
     char *copy = NULL;
@@ -113,7 +152,14 @@ char *pokiStrdup(const char *s) {
  * Checked arithmetic
  * ==========================================================================*/
 
-/* Multiply a*b into *out with overflow checking. */
+/* Multiply `a * b` and store the result in `*out`, detecting size_t overflow.
+ *
+ * Uses compiler overflow builtins on GCC/Clang and a division-based portable
+ * fallback elsewhere so allocation-size math can never wrap silently.
+ *
+ * Arguments:  a, b are unsigned operands; out receives the product (non-NULL).
+ * Returns:    POKI_OK on success, or POKI_EINVAL on NULL out or overflow.
+ * Errors:     on failure *out is left unchanged. */
 int pokiMulSize(size_t a, size_t b, size_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     if (out == NULL) return POKI_EINVAL;
@@ -127,7 +173,14 @@ int pokiMulSize(size_t a, size_t b, size_t *out) {
 #endif
 }
 
-/* Add a+b into *out with overflow checking. */
+/* Add `a + b` and store the result in `*out`, detecting size_t overflow.
+ *
+ * Uses compiler overflow builtins on GCC/Clang and a subtraction-based
+ * portable fallback elsewhere.
+ *
+ * Arguments:  a, b are unsigned operands; out receives the sum (non-NULL).
+ * Returns:    POKI_OK on success, or POKI_EINVAL on NULL out or overflow.
+ * Errors:     on failure *out is left unchanged. */
 int pokiAddSize(size_t a, size_t b, size_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     if (out == NULL) return POKI_EINVAL;
@@ -145,7 +198,14 @@ int pokiAddSize(size_t a, size_t b, size_t *out) {
  * Secure memory
  * ==========================================================================*/
 
-/* Wipe memory so the compiler cannot elide the store. */
+/* Overwrite `len` bytes at `ptr` with zeros without dead-store elimination.
+ *
+ * Uses memset_s when C11 Annex K is available, explicit_bzero on glibc >= 2.25,
+ * and a volatile byte loop as a portable fallback. Call before freeing buffers
+ * that may hold secrets (API keys, tokens, credentials).
+ *
+ * Arguments:  ptr is the buffer to wipe (NULL is a no-op); len is byte count.
+ * Threading:  safe for caller-owned memory. */
 void pokiZeroSecure(void *ptr, size_t len) {
     volatile unsigned char *p = (volatile unsigned char *)ptr;
 
@@ -168,17 +228,29 @@ void pokiZeroSecure(void *ptr, size_t len) {
  * Test fault injection
  * ==========================================================================*/
 
-/* Configure allocation failure injection for tests. */
+/* Arm allocation fault injection for single-threaded unit tests.
+ *
+ * Arguments:  fail_after is the number of allocations allowed to succeed
+ *             before failing all subsequent ones. Negative disables injection.
+ * Threading:  not thread-safe; test code only. */
 void pokiMemFailAfter(int fail_after) {
     g_fail_after = fail_after;
 }
 
-/* Reset fault injection. */
+/* Disable allocation fault injection (restores normal allocation behavior).
+ *
+ * Threading:  not thread-safe; test code only. */
 void pokiMemFailReset(void) {
     g_fail_after = -1;
 }
 
-/* Return number of live allocations tracked by the wrapper. */
+/* Return the number of currently live allocations tracked by this wrapper.
+ *
+ * Tests snapshot this before and after an operation to detect leaks without
+ * requiring an external tool.
+ *
+ * Returns:    current g_live_count.
+ * Threading:  not thread-safe; test code only. */
 size_t pokiMemLiveCount(void) {
     return g_live_count;
 }

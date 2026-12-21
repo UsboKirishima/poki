@@ -28,6 +28,13 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/* =============================================================================
+ * String and key-classification helpers
+ * ==========================================================================*/
+
+/* Strip leading and trailing ASCII whitespace from `s` in place.
+ *
+ * Arguments:  s is a mutable NUL-terminated string (must not be NULL). */
 static void trim(char *s) {
     char *start = s;
     char *end = NULL;
@@ -44,21 +51,44 @@ static void trim(char *s) {
     }
 }
 
+/* Return 1 if `key` appears to reference a credential or secret value.
+ *
+ * Uses substring matching on "secret", "token", "password", and "key" so
+ * newly added provider options fail closed under the 0600 permission check.
+ *
+ * Arguments:  key is canonical key name (NULL returns 0).
+ * Returns:    1 if secret-bearing, 0 otherwise. */
 static int isSecretName(const char *key) {
     if (key == NULL) return 0;
     return (strstr(key, "secret") != NULL || strstr(key, "token") != NULL ||
             strstr(key, "password") != NULL || strstr(key, "key") != NULL);
 }
 
+/* Public wrapper around isSecretName().
+ *
+ * Arguments:  key is canonical key name (NULL returns 0).
+ * Returns:    1 if secret-bearing, 0 otherwise. */
 int pokiConfigKeyIsSecret(const char *key) {
     return isSecretName(key);
 }
 
+/* =============================================================================
+ * Lifecycle and entry insertion
+ * ==========================================================================*/
+
+/* Zero-initialize `cfg` to an empty configuration table.
+ *
+ * Arguments:  cfg is caller-owned storage (NULL is a safe no-op). */
 void pokiConfigInit(pokiConfig *cfg) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
 }
 
+/* Append one validated key/value pair into `cfg->entries`.
+ *
+ * Arguments:  cfg is target config; key and value are NUL-terminated strings;
+ *             line is 1-based source line number.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EFULL, or POKI_EPARSE (too long). */
 static int addEntry(pokiConfig *cfg, const char *key, const char *value, int line) {
     pokiConfigEntry *e = NULL;
     if (cfg == NULL || key == NULL || value == NULL) return POKI_EINVAL;
@@ -73,6 +103,19 @@ static int addEntry(pokiConfig *cfg, const char *key, const char *value, int lin
     return POKI_OK;
 }
 
+/* =============================================================================
+ * Line and document parsing
+ * ==========================================================================*/
+
+/* Parse a single mutable config line and add it to `cfg`.
+ *
+ * Supports blank lines, `#` comments, `key value`, and
+ * `provider <name> <key> <value>` (stored as `provider.<name>.<key>`).
+ * Emits a file:line diagnostic with a fix hint on syntax errors.
+ *
+ * Arguments:  cfg receives the entry; line is mutable NUL-terminated line;
+ *             line_no is 1-based line number; name is label for error output.
+ * Returns:    POKI_OK, POKI_EPARSE, POKI_EFULL, or POKI_EINVAL. */
 static int parseLine(pokiConfig *cfg, char *line, int line_no, const char *name) {
     char *p = line;
     char *key = NULL;
@@ -145,6 +188,14 @@ static int parseLine(pokiConfig *cfg, char *line, int line_no, const char *name)
     return addEntry(cfg, key, value, line_no);
 }
 
+/* Parse configuration text from an in-memory NUL-terminated string.
+ *
+ * Duplicates `text` because strtok_r()/trim() mutate lines in place, then
+ * releases the copy before returning.
+ *
+ * Arguments:  cfg receives entries; text is raw config string; name is error
+ *             label (may be NULL).
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_ENOMEM, POKI_EPARSE, or POKI_EFULL. */
 int pokiConfigParseString(pokiConfig *cfg, const char *text, const char *name) {
     char *copy = NULL;
     char *line = NULL;
@@ -170,6 +221,10 @@ int pokiConfigParseString(pokiConfig *cfg, const char *text, const char *name) {
     return POKI_OK;
 }
 
+/* Return 1 if any entry in `cfg` uses a secret-bearing key name.
+ *
+ * Arguments:  cfg is non-NULL config table.
+ * Returns:    1 if at least one secret-bearing key is present, 0 otherwise. */
 static int configHasSecrets(const pokiConfig *cfg) {
     size_t i = 0;
     for (i = 0; i < cfg->count; i++) {
@@ -178,6 +233,14 @@ static int configHasSecrets(const pokiConfig *cfg) {
     return 0;
 }
 
+/* Open, parse, and permission-check a configuration file on disk.
+ *
+ * Rejects non-regular files and refuses files readable/writable/executable by
+ * group or others when any parsed key looks secret-bearing.
+ *
+ * Arguments:  cfg receives parsed entries; path is filesystem path.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO, POKI_EPARSE, POKI_EFULL, or
+ *             POKI_EPERM. */
 int pokiConfigLoad(pokiConfig *cfg, const char *path) {
     FILE *fp = NULL;
     struct stat st;
@@ -231,6 +294,15 @@ int pokiConfigLoad(pokiConfig *cfg, const char *path) {
     return POKI_OK;
 }
 
+/* =============================================================================
+ * Typed getters
+ * ==========================================================================*/
+
+/* Look up the raw string value associated with `key`.
+ *
+ * Arguments:  cfg is config; key is canonical key; out receives borrowed ptr.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOTFOUND.
+ * Ownership:  *out points into `cfg` (valid until cfg is reinitialized). */
 int pokiConfigGetString(const pokiConfig *cfg, const char *key, const char **out) {
     size_t i = 0;
     if (out == NULL) return POKI_EINVAL;
@@ -245,6 +317,12 @@ int pokiConfigGetString(const pokiConfig *cfg, const char *key, const char **out
     return POKI_ENOTFOUND;
 }
 
+/* Look up `key` and parse it strictly as a base-10 integer in `[min, max]`.
+ *
+ * Arguments:  cfg is config; key is key name; min/max are inclusive bounds;
+ *             out receives parsed int on success.
+ * Returns:    POKI_OK, POKI_ENOTFOUND, POKI_EPARSE (bad syntax/overflow), or
+ *             POKI_EINVAL (NULL out or out of range). */
 int pokiConfigGetInt(const pokiConfig *cfg, const char *key, int min, int max, int *out) {
     const char *s = NULL;
     char *end = NULL;
@@ -260,6 +338,10 @@ int pokiConfigGetInt(const pokiConfig *cfg, const char *key, int min, int max, i
     return POKI_OK;
 }
 
+/* Look up `key` and parse it as a boolean (`1/yes/true/on`, `0/no/false/off`).
+ *
+ * Arguments:  cfg is config; key is key name; out receives 0 or 1.
+ * Returns:    POKI_OK, POKI_ENOTFOUND, POKI_EINVAL, or POKI_EPARSE. */
 int pokiConfigGetBool(const pokiConfig *cfg, const char *key, int *out) {
     const char *s = NULL;
     int rc = pokiConfigGetString(cfg, key, &s);
@@ -278,6 +360,7 @@ int pokiConfigGetBool(const pokiConfig *cfg, const char *key, int *out) {
     return POKI_EPARSE;
 }
 
+/* Return the number of entries currently stored in `cfg` (0 if NULL). */
 size_t pokiConfigCount(const pokiConfig *cfg) {
     if (cfg == NULL) return 0;
     return cfg->count;
