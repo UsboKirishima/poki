@@ -152,7 +152,7 @@ static int cmdListen(const char *socket_path, int json) {
 
     rc = sendSimple(socket_path, POKI_IPC_CMD_LISTEN_START, &resp);
     if (rc != POKI_OK) {
-        char msg[sizeof(socket_path) + 64];
+        char msg[512 + 64];
         snprintf(msg, sizeof(msg), "daemon not reachable at %s (start with: ./build/pokid)",
                  socket_path);
         printMsg(&ui, json, "error", msg);
