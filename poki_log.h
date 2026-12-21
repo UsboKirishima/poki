@@ -24,33 +24,75 @@
  * ==========================================================================*/
 
 /* Log levels ordered by verbosity. Higher numeric value means more verbose. */
-enum pokiLogLevel { POKI_LOG_ERROR = 0, POKI_LOG_WARN = 1, POKI_LOG_INFO = 2, POKI_LOG_DEBUG = 3 };
+enum pokiLogLevel {
+    POKI_LOG_ERROR = 0, /* Unrecoverable or user-visible failure. */
+    POKI_LOG_WARN = 1,  /* Recoverable anomaly or degraded feature. */
+    POKI_LOG_INFO = 2,  /* Normal lifecycle and status events (default). */
+    POKI_LOG_DEBUG = 3  /* Verbose diagnostics (may include sensitive data). */
+};
 
-/* Redaction callback: may rewrite/scrub a message before emission.
- * Arguments: level, input message, output buffer and its size.
- * Returns: pointer to string to emit (may be out or msg). */
+/* =============================================================================
+ * Redaction hook and configuration
+ * ==========================================================================*/
+
+/* Redaction callback invoked before a formatted log line is written.
+ *
+ * Arguments:  level is the message severity (POKI_LOG_*).
+ *             msg is the formatted, NUL-terminated message text.
+ *             out is a caller-owned scratch buffer of `out_size` bytes.
+ *             out_size is the capacity of `out` (including NUL).
+ * Returns:    pointer to the string to emit (typically `out` or `msg`).
+ *             Returning NULL substitutes "(redacted)".
+ * Threading:  must not call back into pokiLogf/pokiLogv recursively. */
 typedef const char *(*pokiLogRedactFn)(int level, const char *msg, char *out, size_t out_size);
 
-/* Set minimum level to emit. Messages below this level are dropped. */
+/* Set the minimum log severity that will be emitted.
+ *
+ * Out-of-range values are clamped to [POKI_LOG_ERROR, POKI_LOG_DEBUG].
+ *
+ * Arguments:  level is the new threshold (POKI_LOG_*). */
 POKI_API void pokiLogSetLevel(int level);
 
-/* Get current minimum level. */
+/* Return the current minimum log severity threshold (POKI_LOG_*). */
 POKI_API int pokiLogGetLevel(void);
 
-/* Set output FILE* (default stderr). NULL resets to stderr. */
+/* Redirect log output to `fp` (caller keeps ownership of the stream).
+ *
+ * Arguments:  fp is an open FILE*, or NULL to reset output back to stderr. */
 POKI_API void pokiLogSetFile(FILE *fp);
 
-/* Install a redaction hook. NULL disables redaction. */
+/* Install or clear the optional message redaction hook.
+ *
+ * Arguments:  fn is the redaction callback, or NULL to disable redaction. */
 POKI_API void pokiLogSetRedact(pokiLogRedactFn fn);
 
-/* Return stable name for a level ("error","warn","info","debug"). */
+/* Return a stable lowercase label for a log level.
+ *
+ * Arguments:  level is a POKI_LOG_* value.
+ * Returns:    "error", "warn", "info", "debug", or "unknown".
+ * Ownership:  static read-only string; must not be freed. */
 POKI_API const char *pokiLogLevelName(int level);
 
-/* Log a formatted message.
- * Format is printf-style. The function adds level/prefix and newline. */
+/* =============================================================================
+ * Logging entry points
+ * ==========================================================================*/
+
+/* Format and emit one log line if `level <= current threshold`.
+ *
+ * Format is printf-style and checked at compile time via POKI_PRINTF. Output
+ * format is "[<level>] <component>: <message>\n". Does not allocate.
+ *
+ * Arguments:  level is the severity (POKI_LOG_*).
+ *             component identifies the subsystem (NULL defaults to "poki").
+ *             fmt is a printf format string (NULL logs "(null)").
+ * Threading:  main thread / non-RT only; never call from audio callback. */
 POKI_API POKI_PRINTF(3, 4) void pokiLogf(int level, const char *component, const char *fmt, ...);
 
-/* va_list variant of pokiLogf. */
+/* Format and emit one log line using an existing va_list.
+ *
+ * Same behavior and constraints as pokiLogf().
+ *
+ * Arguments:  level, component, fmt as in pokiLogf(); ap is initialized va_list. */
 POKI_API POKI_PRINTF(3, 0) void pokiLogv(int level, const char *component, const char *fmt,
                                          va_list ap);
 
