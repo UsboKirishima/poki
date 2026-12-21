@@ -2,8 +2,8 @@
 
 `poki` is an offline-first voice assistant for Linux, written in C.
 
-> **Status:** early development (Phase 0/1 foundation). Most features below are
-> **Planned** and not implemented yet.
+> **Status:** early development (Phase 1 runtime core). Most voice-assistant
+> features below are **Planned** and not implemented yet.
 
 ## Why poki / philosophy
 
@@ -18,9 +18,14 @@
 - **Planned:** wake word and push-to-talk activation.
 - **Planned:** offline speech-to-text and text-to-speech.
 - **Planned:** deterministic intent matching and action dispatch.
-- **Planned:** `pokid` daemon, `poki` CLI, `libpoki` library.
-- **Planned:** `poki doctor` diagnostics.
-- **In progress:** core runtime (config, event loop, IPC, logging, memory/string/ring primitives).
+- **Phase 1 runtime core:** `libpoki` static library, `pokid` daemon (startup
+  hardening, config loading, `IDLE`/`MUTED` state machine, epoll event loop,
+  signal handling, local Unix socket IPC), `poki` CLI (`ping`, `status`, `mute`,
+  `unmute`, `doctor`, `--json`), and terminal UI helpers (`NO_COLOR`/`TERM=dumb`/
+  non-TTY fallbacks).
+- **Phase 1 config:** redis.conf-style parser with typed getters and `0600`
+  permission enforcement when secret-bearing keys are present.
+- **Reference packaging:** hardened systemd user unit at `packaging/pokid.service`.
 
 ## Quick start
 
@@ -59,11 +64,29 @@ Install (planned): `make install PREFIX=/usr`.
 ./build/poki --help
 ```
 
-Planned commands: `poki ping`, `poki status`, `poki mute`, `poki unmute`, `poki doctor`.
+Start the daemon in one terminal (foreground) and talk to it from another:
+
+```sh
+./build/pokid
+./build/poki ping
+./build/poki status
+./build/poki mute
+./build/poki unmute
+./build/poki doctor
+./build/poki --json status
+```
 
 ## Configuration
 
-Planned: `poki.conf` (redis.conf-style). See `poki.conf.example` (planned in this phase).
+`poki.conf` uses a redis.conf-style `key value` format (plus
+`provider <name> <key> <value>`). See `poki.conf.example` for the currently
+documented keys.
+
+Pass a config file to the daemon with:
+
+```sh
+./build/pokid --config path/to/poki.conf
+```
 
 ## Actions
 
@@ -79,7 +102,11 @@ See `docs/ARCHITECTURE.md` (planned).
 - No telemetry.
 - No network connections by default.
 - Spoken text is treated as data, never executed.
-- Local IPC will be authenticated (Unix socket + peer UID).
+- Local IPC uses a Unix socket in `$XDG_RUNTIME_DIR/poki/` (dir mode `0700`,
+  socket mode `0600`) with same-UID `SO_PEERCRED` verification.
+- `pokid` refuses to run as root unless `--allow-root` is passed and applies
+  `umask(077)`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, and
+  `RLIMIT_CORE=0`.
 
 See `SECURITY.md`.
 
@@ -92,8 +119,13 @@ See `docs/PERFORMANCE.md` (planned).
 
 ```sh
 make test
+make test-integration
 make asan
 make ubsan
+make tsan
+make lint
+make format-check
+make docs-check
 ```
 
 ## Contributing
