@@ -17,14 +17,20 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-/* Opaque ring type. */
+/* Opaque ring type.
+ *
+ * Explicit 64-byte padding separates read-mostly fields, producer-owned `head`,
+ * and consumer-owned `tail` onto distinct cache lines without over-aligning
+ * the struct beyond max_align_t (so pokiMalloc/pokiFree remain valid). */
 typedef struct pokiRing {
-    unsigned char *buf;              /* Backing storage, `cap` bytes. */
-    size_t cap;                      /* Capacity, power of two. */
-    size_t mask;                     /* cap - 1. */
-    _Alignas(64) atomic_size_t head; /* Total bytes written. Producer only. */
-    _Alignas(64) atomic_size_t tail; /* Total bytes read. Consumer only. */
-    atomic_size_t overruns;          /* Bytes dropped because ring was full. */
+    unsigned char *buf;         /* Backing storage, `cap` bytes. */
+    size_t cap;                 /* Capacity, power of two. */
+    size_t mask;                /* cap - 1. */
+    unsigned char pad_head[64]; /* Cache-line separation before head. */
+    atomic_size_t head;         /* Total bytes written. Producer only. */
+    unsigned char pad_tail[64]; /* Cache-line separation before tail. */
+    atomic_size_t tail;         /* Total bytes read. Consumer only. */
+    atomic_size_t overruns;     /* Bytes dropped because ring was full. */
 } pokiRing;
 
 /* Create a ring with capacity >= min_cap rounded up to power of two.
