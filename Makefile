@@ -38,14 +38,14 @@ CFLAGS := $(BASE_CFLAGS) -O1 -g3 -fsanitize=thread -fno-omit-frame-pointer
 LDFLAGS := -fsanitize=thread
 endif
 
-LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c
+LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c poki_evloop.c
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
 LIB := $(BUILD_DIR)/libpoki.a
 DAEMON := $(BUILD_DIR)/pokid
 CLI := $(BUILD_DIR)/poki
-TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c poki_test_config.c
+TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c poki_test_config.c poki_test_evloop.c
 TEST_BINS := $(TEST_SRCS:%.c=$(BUILD_DIR)/%)
 
 .PHONY: all release debug test asan ubsan tsan format-check lint clean help dirs
@@ -84,7 +84,7 @@ tsan:
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_test.h'; \
+	@files='$(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_test.h'; \
 	  clang-format --dry-run --Werror $$files
 lint:
 	@echo "== lint =="
