@@ -3,8 +3,9 @@
 import os, subprocess, tempfile, time, signal, pathlib, stat
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-POKID = ROOT / 'build' / 'pokid'
-POKI = ROOT / 'build' / 'poki'
+BIN_DIR = pathlib.Path(os.environ.get('POKI_BIN_DIR', ROOT / 'build'))
+POKID = BIN_DIR / 'pokid'
+POKI = BIN_DIR / 'poki'
 
 def run(cmd, env, check=True):
     p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

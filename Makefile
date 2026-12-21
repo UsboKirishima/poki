@@ -6,7 +6,16 @@ CC ?= cc
 AR ?= ar
 PREFIX ?= /usr/local
 BUILD_DIR := build
-OBJ_DIR := $(BUILD_DIR)/obj
+MODE ?= release
+# Each mode gets its own object and binary directory. This keeps sanitizer
+# builds from silently reusing non-sanitized objects, which would make a
+# "clean" ASan/UBSan/TSan run meaningless.
+OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)
+ifeq ($(MODE),release)
+BIN_DIR := $(BUILD_DIR)
+else
+BIN_DIR := $(BUILD_DIR)/$(MODE)
+endif
 
 WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wformat=2 \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wundef -Wcast-align \
@@ -20,7 +29,6 @@ ifeq ($(HAVE_STACK_CLASH),1)
 HARDEN_CFLAGS += -fstack-clash-protection
 endif
 
-MODE ?= release
 ifeq ($(MODE),release)
 CFLAGS := $(BASE_CFLAGS) -O2 -D_FORTIFY_SOURCE=2 $(HARDEN_CFLAGS)
 LDFLAGS := $(HARDEN_LDFLAGS)
@@ -42,52 +50,60 @@ LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_con
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
-LIB := $(BUILD_DIR)/libpoki.a
-DAEMON := $(BUILD_DIR)/pokid
-CLI := $(BUILD_DIR)/poki
+LIB := $(BIN_DIR)/libpoki.a
+DAEMON := $(BIN_DIR)/pokid
+CLI := $(BIN_DIR)/poki
 TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c
-TEST_BINS := $(TEST_SRCS:%.c=$(BUILD_DIR)/%)
+TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
+LDLIBS := -lm -lpthread
 
-.PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs
+.PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
 release:
-	@$(MAKE) --no-print-directory MODE=release dirs $(LIB) $(DAEMON) $(CLI)
+	@$(MAKE) --no-print-directory MODE=release _build
 debug:
-	@$(MAKE) --no-print-directory MODE=debug dirs $(LIB) $(DAEMON) $(CLI)
+	@$(MAKE) --no-print-directory MODE=debug _build
+_build: dirs $(LIB) $(DAEMON) $(CLI)
 dirs:
-	@mkdir -p $(OBJ_DIR)
+	@mkdir -p $(OBJ_DIR) $(BIN_DIR)
 $(OBJ_DIR)/%.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 $(LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 $(DAEMON): $(OBJ_DIR)/poki_daemon.o $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) -lpthread
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
 $(CLI): $(OBJ_DIR)/poki_cli.o $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS)
-$(BUILD_DIR)/poki_test_%: poki_test_%.c $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) -lpthread
-test: debug
-	@$(MAKE) --no-print-directory MODE=debug dirs $(TEST_BINS)
-	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
-	@$(MAKE) --no-print-directory test-integration
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
+$(BIN_DIR)/poki_test_%: poki_test_%.c $(LIB)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
+test:
+	@$(MAKE) --no-print-directory MODE=debug _test
+	@$(MAKE) --no-print-directory MODE=debug _test-integration
 	@echo "All tests passed."
-test-integration: debug
+_test: dirs $(LIB) $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
+test-integration:
+	@$(MAKE) --no-print-directory MODE=debug _test-integration
+_test-integration: dirs $(DAEMON) $(CLI)
 	@echo "== tests/test_flow_ipc.py =="
 	@if command -v python3 >/dev/null 2>&1; then \
-		python3 tests/test_flow_ipc.py; \
+		POKI_BIN_DIR="$(BIN_DIR)" python3 tests/test_flow_ipc.py; \
 	else \
 		echo "python3 not found (skipping integration test)"; \
 	fi
 asan:
-	@$(MAKE) --no-print-directory MODE=asan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=asan _asan
+_asan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "ASan/UBSan tests passed."
 ubsan:
-	@$(MAKE) --no-print-directory MODE=ubsan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=ubsan _ubsan
+_ubsan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "UBSan tests passed."
 tsan:
-	@$(MAKE) --no-print-directory MODE=tsan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=tsan _tsan
+_tsan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "TSan tests passed."
 format-check:

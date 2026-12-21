@@ -20,3 +20,4 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.
 - Removed redundant header length write and stale `(void)uid` in `poki_ipc.c` and aligned `poki_ipc.h` header diagram with the 8-byte wire format.
+- Isolated object and binary directories per build mode (`build/obj/<mode>`, `build/<mode>/`) so sanitizer runs never reuse release objects; integration tests now honor `POKI_BIN_DIR`.
