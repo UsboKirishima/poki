@@ -16,6 +16,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `poki_state` and `pokid`: startup hardening, config loading, `IDLE`/`MUTED` state machine, IPC command handling, signal shutdown, and `packaging/pokid.service`.
   - `poki` CLI: `ping`, `status`, `mute`, `unmute`, `doctor`, and `--json` output.
   - `tests/test_flow_ipc.py` end-to-end daemon/CLI integration test wired into `make test` (`make test-integration`).
+- Phase 2 audio capture and VAD:
+  - `poki_audio`/`poki_pcm`: canonical 16 kHz mono S16LE format plus streaming PCM format, channel, and sample-rate conversion.
 
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.
