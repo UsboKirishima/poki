@@ -28,6 +28,15 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `poki_provider`: registry and auth resolution for `openai`, `anthropic`/`claude`, `gemini`, `deepseek`, `xai`/`grok`, and local OpenAI-compatible LLM servers, with env fallbacks (`OPENAI_API_KEY`, etc.) and provider-specific header formatting (Gemini header instead of URL key, Anthropic version header).
   - CLI: `poki auth list|set|remove|path`, JSON output for `list`, stdin-only secret input with TTY echo suppression, and integration tests covering storage, masking, env fallback, removal, malformed input, and loose-permission rejection.
   - `docs/AUTH.md` documents the provider table, storage format, resolution precedence, and future HTTP client contract.
+- Native speech-to-text:
+  - `poki_stt`: pluggable engine registry and public API (`pokiSttCreate`, `pokiSttTranscribe`, `pokiSttEngineAvailable`, `pokiSttEngineName`, `pokiSttConfigInit`, `pokiSttFree`) with the built-in `native` engine.
+  - From-scratch front end in `poki_stt_native.c`: 25 ms / 10 ms framing, pre-emphasis, Hann window, radix-2 512-point FFT, 26 mel filters, log, orthonormal DCT-II, voice-frame gating, and per-utterance mean/std MFCC features.
+  - Validated version 1 binary model loader (`POKISTT1`): strict little-endian parsing, dimension/layer/label checks, UTF-8/control-character label validation, finite-weight checks, no trailing bytes, `O_NOFOLLOW`, 16 MiB cap, and all scratch allocated before inference (no allocation during transcription).
+  - Small MLP runtime (linear/ReLU layers + softmax) with confidence thresholding and digital-silence rejection.
+  - Capture pipeline collects canonical utterance PCM on request (`pokiCaptureConfig.utterance_max_samples`, `pokiCaptureUtterance`, truncation tracking, stats fields) without changing pipelines that do not opt in.
+  - Daemon/CLI integration: `stt.engine`, `stt.model`, `stt.min_confidence` config keys; lazy model loading; transcription of `result=speech` sessions; `LISTEN_STATUS` adds `utterance_samples`, `utterance_truncated`, `stt`, `confidence`, and trailing `text=`; `poki listen --json` emits an escaped `"text"` field. Transcripts are never logged at INFO and never written to disk.
+  - `tools/poki_stt_train.py`: dependency-free Python 3 trainer that mirrors the C front end, trains a small MLP from label-per-directory mono 16 kHz WAV data, folds feature standardization into the first layer, and writes version 1 model files.
+  - `docs/STT.md` documents the signal path, model format, API, daemon integration, privacy behavior, and training workflow; `poki_test_stt.c` covers model validation, inference, thresholds, silence, and Unicode labels; integration tests cover end-to-end transcription and JSON escaping.
 
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.

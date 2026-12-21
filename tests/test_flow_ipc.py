@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Integration test: start pokid with temp runtime dir and exercise CLI.
-import os, struct, subprocess, tempfile, time, signal, pathlib, stat
+import json, os, struct, subprocess, tempfile, time, signal, pathlib, stat
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN_DIR = pathlib.Path(os.environ.get('POKI_BIN_DIR', ROOT / 'build'))
@@ -43,6 +43,19 @@ def stop_daemon(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         raise SystemExit('daemon did not exit on SIGTERM')
+    return proc.stdout.read() if proc.stdout else ''
+
+
+def write_test_model(path, label):
+    """Write a minimal valid native STT model: 26 -> 1 softmax, label fixed."""
+    label_bytes = label.encode('utf-8')
+    data = b'POKISTT1'
+    data += struct.pack('<IIII', 1, 26, 1, 1)       # version, features, labels, layers
+    data += struct.pack('<III', 26, 1, 2)           # 26 -> 1, softmax
+    data += struct.pack('<H', len(label_bytes)) + label_bytes
+    data += struct.pack('<f', 0.0)                  # bias
+    data += struct.pack('<26f', *([0.0] * 26))      # weights
+    path.write_bytes(data)
 
 
 def test_listen():
@@ -99,6 +112,66 @@ def test_listen():
             run([str(POKI), 'unmute'], env)
         finally:
             stop_daemon(proc)
+
+
+def test_listen_with_stt():
+    """Transcribe through the native engine and check JSON escaping/privacy."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        tmp = pathlib.Path(td)
+        fixture = tmp / 'fixture.pcm'
+        write_fixture(fixture, True)
+        model = tmp / 'model.bin'
+        label = 'say "hello"'
+        write_test_model(model, label)
+        conf = tmp / 'poki.conf'
+        conf.write_text(
+            'audio.backend fake\n'
+            f'audio.device {fixture}\n'
+            'audio.sample_rate 16000\n'
+            'audio.channels 1\n'
+            'audio.format s16le\n'
+            'vad.calibration_ms 40\n'
+            'vad.min_speech_ms 40\n'
+            'vad.hangover_ms 100\n'
+            'vad.adapt_noise no\n'
+            'listen.timeout_ms 5000\n'
+            'stt.engine native\n'
+            f'stt.model {model}\n'
+            'stt.min_confidence 50\n'
+        )
+        proc, sock = start_daemon(env, ['--config', str(conf)])
+        try:
+            p = run([str(POKI), '--json', 'listen'], env)
+            obj = json.loads(p.stdout)
+            assert obj['ok'] is True, obj
+            assert obj['text'] == label, obj
+            assert 'result=speech' in obj['response'], obj
+            assert 'stt=ok' in obj['response'], obj
+            assert 'confidence=100' in obj['response'], obj
+            assert 'utterance_samples=9600' in obj['response'], obj
+
+            p = run([str(POKI), 'listen'], env)
+            assert 'text=' + label in p.stdout, p.stdout
+            p = run([str(POKI), 'status'], env)
+            assert 'stt=ok' in p.stdout and 'confidence=100' in p.stdout, p.stdout
+        finally:
+            log = stop_daemon(proc)
+        # INFO logs are the default; transcripts must not appear there.
+        assert label not in log, log
+
+
+def test_invalid_stt_engine_config():
+    """An unknown stt.engine must fail startup with a clear message."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        conf = pathlib.Path(td) / 'bad-stt.conf'
+        conf.write_text('stt.engine bogus\n')
+        p = run([str(POKID), '--config', str(conf)], env, check=False)
+        assert p.returncode != 0
+        assert 'stt.engine' in p.stdout, p.stdout
 
 
 def test_invalid_audio_config():
@@ -208,6 +281,8 @@ def main():
         run([str(POKI), 'status'], env) # ensure still up
         stop_daemon(proc)
     test_listen()
+    test_listen_with_stt()
+    test_invalid_stt_engine_config()
     test_invalid_audio_config()
     test_auth_cli()
     print('ok')

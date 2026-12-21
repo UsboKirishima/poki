@@ -2,9 +2,9 @@
 
 `poki` is an offline-first voice assistant for Linux, written in C.
 
-> **Status:** early development (Phase 2 audio capture and VAD). Wake word,
-> speech-to-text, intent matching, actions, and text-to-speech are **Planned**
-> and not implemented yet.
+> **Status:** early development (audio capture, VAD, credential storage, and
+> an experimental native speech-to-text engine). Wake word, intent matching,
+> actions, and text-to-speech are **Planned** and not implemented yet.
 
 ## Why poki / philosophy
 
@@ -25,7 +25,13 @@
   OpenAI, Claude (Anthropic), Gemini, DeepSeek, Grok (xAI), and local
   OpenAI-compatible LLM servers. Managed with `poki auth list|set|remove|path`;
   cloud requests remain opt-in and are not implemented yet.
-- **Planned:** offline speech-to-text and text-to-speech.
+- **Experimental (speech-to-text):** a from-scratch, offline `native` engine
+  (`poki_stt`) with a 16 kHz MFCC front end (pre-emphasis, Hann window,
+  512-point FFT, 26 mel filters, DCT-II) and a small validated MLP model
+  runtime. Models are trained locally with the dependency-free
+  `tools/poki_stt_train.py`; see `docs/STT.md`. The current engine is a
+  fixed-vocabulary utterance classifier, not open-vocabulary dictation.
+- **Planned:** text-to-speech.
 - **Planned:** deterministic intent matching and action dispatch.
 - **Phase 1 runtime core:** `libpoki` static library, `pokid` daemon (startup
   hardening, config loading, `IDLE`/`MUTED` state machine, epoll event loop,
@@ -58,6 +64,8 @@ make
 | Fedora | `gcc clang make` (`alsa-lib-devel` optional) |
 | Arch | `base-devel clang` (`alsa-lib` optional) |
 | Alpine | `build-base clang` (`alsa-lib-dev` optional) |
+
+The optional model trainer only needs Python 3 and its standard library.
 
 Build:
 
@@ -112,8 +120,28 @@ environment fallbacks.
 `poki listen` is push-to-talk capture: it asks the daemon to open the configured
 backend, converts incoming audio to 16 kHz mono, runs the energy VAD, and
 reports a final status line such as `result=speech`, `result=no_speech`,
-`result=timeout`, or `result=cancelled`. The daemon logs only state changes and
-counters, never audio or transcript content.
+`result=timeout`, or `result=cancelled`. When `stt.model` is configured, a
+speech session is transcribed by the native engine and the status line adds
+`utterance_samples=`, `utterance_truncated=`, `stt=`, `confidence=`, and a
+trailing `text=` field (JSON mode also emits an escaped `"text"` field). The
+daemon logs only state changes and counters at the default level, never audio
+or transcript content; transcripts appear only when debug logging is enabled.
+
+Train a model from mono 16 kHz WAV folders (one folder per label) and enable
+it in `poki.conf`:
+
+```sh
+tools/poki_stt_train.py --data data/ --out commands.pokistt
+```
+
+```conf
+stt.engine native
+stt.model /path/to/commands.pokistt
+stt.min_confidence 50
+```
+
+See `docs/STT.md` for the signal path, model format, validation rules, and
+training details.
 
 Without a real microphone, capture can be exercised with the deterministic
 `fake` backend by pointing `audio.device` at a raw PCM fixture (see the
@@ -123,8 +151,8 @@ integration test for an example).
 
 `poki.conf` uses a redis.conf-style `key value` format (plus
 `provider <name> <key> <value>`). See `poki.conf.example` for the currently
-documented keys, including Phase 2 `audio.*`, `vad.*`, and `listen.timeout_ms`
-settings.
+documented keys, including `audio.*`, `vad.*`, `listen.timeout_ms`, and
+`stt.engine` / `stt.model` / `stt.min_confidence` settings.
 
 Pass a config file to the daemon with:
 
@@ -139,8 +167,9 @@ Planned. See `docs/ACTIONS.md` (planned).
 ## Architecture overview
 
 Implemented so far: capture backend -> lock-free SPSC ring -> streaming PCM
-converter -> energy VAD (Phase 2). Planned: wake word -> STT -> intent ->
-action -> TTS. See `docs/ARCHITECTURE.md` (planned).
+converter -> energy VAD -> native STT (when a model is configured). Planned:
+wake word -> intent -> action -> TTS. See `docs/ARCHITECTURE.md` (planned) and
+`docs/STT.md` for the STT engine.
 
 ## Security and privacy
 
@@ -152,6 +181,9 @@ action -> TTS. See `docs/ARCHITECTURE.md` (planned).
 - `pokid` refuses to run as root unless `--allow-root` is passed and applies
   `umask(077)`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, and
   `RLIMIT_CORE=0`.
+- STT runs locally with no network I/O; model files are opened with
+  `O_NOFOLLOW`, strictly validated before use, and transcripts are never
+  written to disk or logged at the default level.
 
 See `SECURITY.md`.
 

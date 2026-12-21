@@ -102,6 +102,32 @@ static const char *yesno(int v) {
     return v ? "yes" : "no";
 }
 
+/* Forward declaration: JSON string escaping is defined with the auth helpers
+ * below and reused by `poki listen --json`. */
+static void printJsonString(FILE *out, const char *s);
+
+/* Search only the fixed key=value prefix of a listen status reply, before the
+ * free-form `text=` field. This prevents a transcript label containing, for
+ * example, "listening=no" from being mistaken for protocol state. */
+static int payloadHeadContains(const char *payload, const char *needle) {
+    const char *marker = strstr(payload, " text=");
+    size_t head_len = marker != NULL ? (size_t)(marker - payload) : strlen(payload);
+    size_t nlen = strlen(needle);
+    size_t i = 0;
+
+    if (nlen == 0 || nlen > head_len) return 0;
+    for (i = 0; i + nlen <= head_len; i++) {
+        if (memcmp(payload + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Return the transcript portion of a listen status reply (may be ""). */
+static const char *payloadText(const char *payload) {
+    const char *marker = strstr(payload, " text=");
+    return marker != NULL ? marker + 6 : "";
+}
+
 /* Run one push-to-talk listen session: ask the daemon to start capture, poll
  * LISTEN_STATUS until the session ends, and print the final status line (which
  * carries result= and counters). Polling keeps the daemon single-threaded and
@@ -152,11 +178,15 @@ static int cmdListen(const char *socket_path, int json) {
             printMsg(&ui, json, "error", "lost connection to daemon while listening");
             return 1;
         }
-        if (strstr(resp.payload, "listening=no") != NULL) {
-            failed = strstr(resp.payload, "result=error") != NULL;
+        if (payloadHeadContains(resp.payload, "listening=no")) {
+            failed = payloadHeadContains(resp.payload, "result=error") ||
+                     payloadHeadContains(resp.payload, "stt=error");
             if (json) {
-                printf("{\"ok\":%s,\"cmd\":\"listen\",\"response\":\"%s\"}\n",
-                       failed ? "false" : "true", resp.payload);
+                printf("{\"ok\":%s,\"cmd\":\"listen\",\"response\":", failed ? "false" : "true");
+                printJsonString(stdout, resp.payload);
+                printf(",\"text\":");
+                printJsonString(stdout, payloadText(resp.payload));
+                printf("}\n");
             } else {
                 printMsg(&ui, 0, failed ? "error" : "ok", resp.payload);
             }

@@ -34,6 +34,7 @@
 #include "poki_log.h"
 #include "poki_mem.h"
 #include "poki_state.h"
+#include "poki_stt.h"
 #include "poki_vad.h"
 
 #include <errno.h>
@@ -66,6 +67,17 @@
 #define POKI_CFG_TIMEOUT_MAX_MS 60000
 #define POKI_CFG_TIMEOUT_DEFAULT_MS 10000
 #define POKI_CFG_MS_MAX 60000
+#define POKI_CFG_STT_ENGINE_MAX 32
+#define POKI_CFG_STT_MODEL_MAX 512
+
+/* Speech-to-text session state reported in LISTEN_STATUS. */
+enum pokiSttSessionState {
+    POKI_STT_SESSION_DISABLED = 0, /* stt.model is empty. */
+    POKI_STT_SESSION_PENDING = 1,  /* Session active, not transcribed yet. */
+    POKI_STT_SESSION_SKIPPED = 2,  /* Session ended without speech. */
+    POKI_STT_SESSION_OK = 3,       /* Transcription succeeded. */
+    POKI_STT_SESSION_ERROR = 4     /* Engine/model failed; see logs. */
+};
 
 struct pokiDaemon {
     pokiEvLoop *loop;      /* Event loop; owns IPC and capture fds. */
@@ -87,6 +99,12 @@ struct pokiDaemon {
     pokiVadConfig vad;                        /* Effective VAD tunables. */
     int listen_timeout_ms;                    /* Session timeout. */
 
+    /* Speech-to-text configuration (model loading is lazy). */
+    char stt_engine[POKI_CFG_STT_ENGINE_MAX]; /* "native" by default. */
+    char stt_model[POKI_CFG_STT_MODEL_MAX];   /* Empty disables STT. */
+    int stt_min_confidence;                   /* 0..100 inclusive. */
+    pokiStt *stt;                             /* Lazy engine, NULL until used. */
+
     /* Active listen session (at most one at a time). */
     pokiCapture *capture;   /* Non-NULL while a session is active. */
     int capture_fd;         /* Registered capture eventfd, or -1. */
@@ -97,6 +115,9 @@ struct pokiDaemon {
     /* Last finished session's snapshot, for status after capture is closed. */
     pokiCaptureStats last_stats;
     char last_backend[32];
+    char last_text[POKI_STT_TEXT_MAX]; /* Transcript (only at DEBUG in logs). */
+    int last_confidence;               /* 0..100 from the last transcription. */
+    int last_stt_state;                /* enum pokiSttSessionState. */
 };
 
 /* Return the stable uppercase label for `state`.
@@ -264,6 +285,20 @@ static int loadListenConfig(struct pokiDaemon *d) {
     rc = cfgGetIntDefault(&d->cfg, "listen.timeout_ms", POKI_CFG_TIMEOUT_DEFAULT_MS,
                           POKI_CFG_TIMEOUT_MIN_MS, POKI_CFG_TIMEOUT_MAX_MS, &d->listen_timeout_ms);
     if (rc != POKI_OK) return rc;
+
+    rc = cfgGetStringDefault(&d->cfg, "stt.engine", "native", d->stt_engine, sizeof(d->stt_engine));
+    if (rc != POKI_OK) return rc;
+    if (!pokiSttEngineAvailable(d->stt_engine)) {
+        fprintf(stderr,
+                "pokid: invalid config stt.engine (engine '%s' is not available in this build)\n",
+                d->stt_engine);
+        return POKI_EINVAL;
+    }
+    rc = cfgGetStringDefault(&d->cfg, "stt.model", "", d->stt_model, sizeof(d->stt_model));
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetIntDefault(&d->cfg, "stt.min_confidence", POKI_STT_MIN_CONFIDENCE_DEFAULT, 0, 100,
+                          &d->stt_min_confidence);
+    if (rc != POKI_OK) return rc;
     return POKI_OK;
 }
 
@@ -374,6 +409,40 @@ static void sdNotifyStopping(void) {
  * Everything else (converter, VAD, IPC replies, logging) happens here.
  * ==========================================================================*/
 
+/* Return the stable status token for an STT session state. */
+static const char *sttSessionStateName(int state) {
+    switch (state) {
+        case POKI_STT_SESSION_PENDING:
+            return "pending";
+        case POKI_STT_SESSION_SKIPPED:
+            return "skipped";
+        case POKI_STT_SESSION_OK:
+            return "ok";
+        case POKI_STT_SESSION_ERROR:
+            return "error";
+        default:
+            return "disabled";
+    }
+}
+
+/* Create the native STT engine on first use. The model is never loaded while
+ * pokid sits idle, matching the lazy-model startup rule. */
+static int daemonEnsureStt(struct pokiDaemon *d) {
+    pokiSttConfig cfg;
+    int rc = POKI_OK;
+
+    if (d->stt != NULL) return POKI_OK;
+    pokiSttConfigInit(&cfg);
+    cfg.min_confidence = d->stt_min_confidence;
+    rc = pokiSttCreate(d->stt_engine, d->stt_model, &cfg, &d->stt);
+    if (rc != POKI_OK) {
+        pokiLogWarn("stt", "cannot load model '%s' with engine '%s': %s", d->stt_model,
+                    d->stt_engine, pokiStrError(rc));
+        d->stt = NULL;
+    }
+    return rc;
+}
+
 /* Format an error reply payload. `code` is a stable machine-readable token. */
 static void replyError(pokiIpcFrame *resp, const char *code) {
     snprintf(resp->payload, sizeof(resp->payload), "error=%s", code);
@@ -395,11 +464,14 @@ static void fillListenStatus(struct pokiDaemon *d, char *buf, size_t buf_size) {
     }
     snprintf(buf, buf_size,
              "state=%s listening=%s result=%s backend=%s frames=%llu speech_frames=%llu "
-             "speech_starts=%llu speech_ends=%llu dropped_bytes=%llu eos=%d",
+             "speech_starts=%llu speech_ends=%llu dropped_bytes=%llu eos=%d "
+             "utterance_samples=%llu utterance_truncated=%d stt=%s confidence=%d text=%s",
              stateName(d->state), d->listening ? "yes" : "no", d->listen_result, backend,
              (unsigned long long)st.frames, (unsigned long long)st.speech_frames,
              (unsigned long long)st.speech_starts, (unsigned long long)st.speech_ends,
-             (unsigned long long)st.dropped_bytes, st.eos);
+             (unsigned long long)st.dropped_bytes, st.eos, (unsigned long long)st.utterance_samples,
+             st.utterance_truncated, sttSessionStateName(d->last_stt_state), d->last_confidence,
+             d->last_text);
 }
 
 static void onCapture(pokiEvLoop *loop, int fd, unsigned events, void *user);
@@ -425,6 +497,39 @@ static void finishListening(struct pokiDaemon *d, const char *result) {
         rc = pokiCaptureStop(d->capture);
         if (rc != POKI_OK && rc != POKI_ESTATE)
             pokiLogWarn("listen", "capture stop failed: %s", pokiStrError(rc));
+
+        /* Transcribe before freeing the capture object because the utterance
+         * buffer is owned by it. The transcript is only logged at DEBUG. */
+        if (strcmp(result, "speech") == 0 && d->stt_model[0] != '\0') {
+            size_t samples = 0;
+            int truncated = 0;
+            const int16_t *pcm = pokiCaptureUtterance(d->capture, &samples, &truncated);
+            if (daemonEnsureStt(d) != POKI_OK) {
+                d->last_stt_state = POKI_STT_SESSION_ERROR;
+            } else if (pcm != NULL && samples > 0) {
+                char text[POKI_STT_TEXT_MAX];
+                int confidence = 0;
+                int trc = pokiSttTranscribe(d->stt, pcm, samples, text, sizeof(text), &confidence);
+                if (trc != POKI_OK) {
+                    pokiLogWarn("stt", "transcription failed: %s", pokiStrError(trc));
+                    d->last_stt_state = POKI_STT_SESSION_ERROR;
+                } else {
+                    snprintf(d->last_text, sizeof(d->last_text), "%s", text);
+                    d->last_confidence = confidence;
+                    d->last_stt_state = POKI_STT_SESSION_OK;
+                    pokiLogInfo("stt", "transcribed %zu samples (confidence=%d, truncated=%d)",
+                                samples, confidence, truncated);
+                    pokiLogDebug("stt", "transcript: %s", d->last_text);
+                }
+            } else {
+                d->last_stt_state = POKI_STT_SESSION_OK;
+                d->last_confidence = 0;
+                d->last_text[0] = '\0';
+            }
+        } else if (d->stt_model[0] != '\0') {
+            d->last_stt_state = POKI_STT_SESSION_SKIPPED;
+        }
+
         pokiCaptureGetStats(d->capture, &st);
         d->last_stats = st;
         pokiCaptureFree(d->capture);
@@ -471,6 +576,7 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
     cfg.requested_format = &fmt;
     cfg.vad = &d->vad;
     cfg.ring_cap_bytes = d->audio_ring_bytes;
+    cfg.utterance_max_samples = d->stt_model[0] != '\0' ? POKI_STT_MAX_SAMPLES : 0u;
 
     rc = pokiCaptureCreate(&cfg, &cap);
     if (rc != POKI_OK) {
@@ -510,6 +616,10 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
     d->listen_timer = tid;
     d->listening = 1;
     memset(&d->last_stats, 0, sizeof(d->last_stats));
+    d->last_text[0] = '\0';
+    d->last_confidence = 0;
+    d->last_stt_state =
+        d->stt_model[0] != '\0' ? POKI_STT_SESSION_PENDING : POKI_STT_SESSION_DISABLED;
     snprintf(d->last_backend, sizeof(d->last_backend), "%s", pokiCaptureBackendName(cap));
     snprintf(d->listen_result, sizeof(d->listen_result), "%s", "listening");
     pokiLogInfo("listen", "started (backend=%s timeout_ms=%d)", d->last_backend,
@@ -709,6 +819,7 @@ int main(int argc, char **argv) {
     d.state = POKI_STATE_IDLE;
     d.running = 1;
     d.uid = getuid();
+    d.last_stt_state = POKI_STT_SESSION_DISABLED;
     snprintf(d.listen_result, sizeof(d.listen_result), "%s", "idle");
     pokiConfigInit(&d.cfg);
 
@@ -783,6 +894,7 @@ int main(int argc, char **argv) {
     pokiLogInfo("daemon", "shutting down");
     if (d.listening) finishListening(&d, "cancelled");
 
+    pokiSttFree(d.stt);
     if (sfd >= 0) close(sfd);
     if (d.listen_fd >= 0) close(d.listen_fd);
     unlink(d.socket_path);
