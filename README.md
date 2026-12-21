@@ -2,8 +2,9 @@
 
 `poki` is an offline-first voice assistant for Linux, written in C.
 
-> **Status:** early development (Phase 1 runtime core). Most voice-assistant
-> features below are **Planned** and not implemented yet.
+> **Status:** early development (Phase 2 audio capture and VAD). Wake word,
+> speech-to-text, intent matching, actions, and text-to-speech are **Planned**
+> and not implemented yet.
 
 ## Why poki / philosophy
 
@@ -15,7 +16,10 @@
 
 ## Features
 
-- **Planned:** wake word and push-to-talk activation.
+- **Planned:** wake word activation.
+- **Experimental (Phase 2):** push-to-talk capture with `poki listen`, an
+  energy-based VAD with adaptive noise floor and hangover, a deterministic
+  `fake` file backend for hermetic tests, and an optional ALSA backend.
 - **Planned:** offline speech-to-text and text-to-speech.
 - **Planned:** deterministic intent matching and action dispatch.
 - **Phase 1 runtime core:** `libpoki` static library, `pokid` daemon (startup
@@ -23,6 +27,10 @@
   signal handling, local Unix socket IPC), `poki` CLI (`ping`, `status`, `mute`,
   `unmute`, `doctor`, `--json`), and terminal UI helpers (`NO_COLOR`/`TERM=dumb`/
   non-TTY fallbacks).
+- **Phase 2 audio capture:** `poki_audio`/`poki_pcm` canonical 16 kHz mono
+  S16LE format and streaming converter, `poki_vad`, and the lock-free
+  `poki_capture` pipeline (backend callback -> SPSC ring -> PCM -> VAD with
+  eventfd wakeup and EOS handling).
 - **Phase 1 config:** redis.conf-style parser with typed getters and `0600`
   permission enforcement when secret-bearing keys are present.
 - **Reference packaging:** hardened systemd user unit at `packaging/pokid.service`.
@@ -41,16 +49,24 @@ make
 
 | Distro | Build deps (planned/minimal) |
 |---|---|
-| Debian/Ubuntu | `build-essential clang make` |
-| Fedora | `gcc clang make` |
-| Arch | `base-devel clang` |
-| Alpine | `build-base clang` |
+| Debian/Ubuntu | `build-essential clang make` (`libasound2-dev` optional) |
+| Fedora | `gcc clang make` (`alsa-lib-devel` optional) |
+| Arch | `base-devel clang` (`alsa-lib` optional) |
+| Alpine | `build-base clang` (`alsa-lib-dev` optional) |
 
 Build:
 
 ```sh
 make
 make test
+```
+
+Build with the optional ALSA capture backend (the core build needs no external
+libraries):
+
+```sh
+make WITH_ALSA=1
+make WITH_ALSA=1 test
 ```
 
 Install (planned): `make install PREFIX=/usr`.
@@ -72,15 +88,29 @@ Start the daemon in one terminal (foreground) and talk to it from another:
 ./build/poki status
 ./build/poki mute
 ./build/poki unmute
+./build/poki listen
+./build/pokid --config /path/to/poki.conf
+./build/poki listen
 ./build/poki doctor
 ./build/poki --json status
 ```
+
+`poki listen` is push-to-talk capture: it asks the daemon to open the configured
+backend, converts incoming audio to 16 kHz mono, runs the energy VAD, and
+reports a final status line such as `result=speech`, `result=no_speech`,
+`result=timeout`, or `result=cancelled`. The daemon logs only state changes and
+counters, never audio or transcript content.
+
+Without a real microphone, capture can be exercised with the deterministic
+`fake` backend by pointing `audio.device` at a raw PCM fixture (see the
+integration test for an example).
 
 ## Configuration
 
 `poki.conf` uses a redis.conf-style `key value` format (plus
 `provider <name> <key> <value>`). See `poki.conf.example` for the currently
-documented keys.
+documented keys, including Phase 2 `audio.*`, `vad.*`, and `listen.timeout_ms`
+settings.
 
 Pass a config file to the daemon with:
 
@@ -94,8 +124,9 @@ Planned. See `docs/ACTIONS.md` (planned).
 
 ## Architecture overview
 
-Planned pipeline: capture -> ring -> VAD/wake -> STT -> intent -> action -> TTS.
-See `docs/ARCHITECTURE.md` (planned).
+Implemented so far: capture backend -> lock-free SPSC ring -> streaming PCM
+converter -> energy VAD (Phase 2). Planned: wake word -> STT -> intent ->
+action -> TTS. See `docs/ARCHITECTURE.md` (planned).
 
 ## Security and privacy
 

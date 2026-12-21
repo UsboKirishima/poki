@@ -6,12 +6,36 @@ CC ?= cc
 AR ?= ar
 PREFIX ?= /usr/local
 BUILD_DIR := build
-OBJ_DIR := $(BUILD_DIR)/obj
+MODE ?= release
+# Each mode gets its own object and binary directory. This keeps sanitizer
+# builds from silently reusing non-sanitized objects, which would make a
+# "clean" ASan/UBSan/TSan run meaningless. Optional dependency variants also
+# use a distinct directory so toggling WITH_ALSA never reuses stale objects
+# or archives.
+WITH_ALSA ?= 0
+BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)
+OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)$(BUILD_VARIANT)
+ifeq ($(MODE),release)
+BIN_DIR := $(BUILD_DIR)$(BUILD_VARIANT)
+else
+BIN_DIR := $(BUILD_DIR)/$(MODE)$(BUILD_VARIANT)
+endif
 
 WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wformat=2 \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wundef -Wcast-align \
 	-Wnull-dereference -Wdouble-promotion -Wwrite-strings
-BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden
+# ALSA is an optional platform backend. Core builds with no external
+# libraries; WITH_ALSA=1 links libasound and registers the "alsa" backend.
+ALSA_CFLAGS :=
+ALSA_LIBS :=
+ifeq ($(WITH_ALSA),1)
+ALSA_CFLAGS := $(shell pkg-config --cflags alsa 2>/dev/null)
+ALSA_LIBS := $(shell pkg-config --libs alsa 2>/dev/null || echo -lasound)
+endif
+BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden $(ALSA_CFLAGS)
+ifeq ($(WITH_ALSA),1)
+BASE_CFLAGS += -DPOKI_WITH_ALSA=1
+endif
 HARDEN_CFLAGS := -fstack-protector-strong -fPIE -fno-strict-overflow
 HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now,-z,noexecstack
 
@@ -20,7 +44,6 @@ ifeq ($(HAVE_STACK_CLASH),1)
 HARDEN_CFLAGS += -fstack-clash-protection
 endif
 
-MODE ?= release
 ifeq ($(MODE),release)
 CFLAGS := $(BASE_CFLAGS) -O2 -D_FORTIFY_SOURCE=2 $(HARDEN_CFLAGS)
 LDFLAGS := $(HARDEN_LDFLAGS)
@@ -38,61 +61,76 @@ CFLAGS := $(BASE_CFLAGS) -O1 -g3 -fsanitize=thread -fno-omit-frame-pointer
 LDFLAGS := -fsanitize=thread
 endif
 
-LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c poki_evloop.c poki_ui.c poki_ipc.c poki_state.c
+LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c \
+	poki_evloop.c poki_ui.c poki_ipc.c poki_state.c poki_audio.c poki_audio_fake.c \
+	poki_pcm.c poki_vad.c poki_capture.c
+ifeq ($(WITH_ALSA),1)
+LIB_SRCS += poki_audio_alsa.c
+endif
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
-LIB := $(BUILD_DIR)/libpoki.a
-DAEMON := $(BUILD_DIR)/pokid
-CLI := $(BUILD_DIR)/poki
-TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c
-TEST_BINS := $(TEST_SRCS:%.c=$(BUILD_DIR)/%)
+LIB := $(BIN_DIR)/libpoki.a
+DAEMON := $(BIN_DIR)/pokid
+CLI := $(BIN_DIR)/poki
+TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c \
+	poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
+	poki_test_pcm.c poki_test_vad.c poki_test_audio.c poki_test_capture.c
+TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
+LDLIBS := -lm -lpthread $(ALSA_LIBS)
 
-.PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs
+.PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
 release:
-	@$(MAKE) --no-print-directory MODE=release dirs $(LIB) $(DAEMON) $(CLI)
+	@$(MAKE) --no-print-directory MODE=release _build
 debug:
-	@$(MAKE) --no-print-directory MODE=debug dirs $(LIB) $(DAEMON) $(CLI)
+	@$(MAKE) --no-print-directory MODE=debug _build
+_build: dirs $(LIB) $(DAEMON) $(CLI)
 dirs:
-	@mkdir -p $(OBJ_DIR)
+	@mkdir -p $(OBJ_DIR) $(BIN_DIR)
 $(OBJ_DIR)/%.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 $(LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 $(DAEMON): $(OBJ_DIR)/poki_daemon.o $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) -lpthread
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
 $(CLI): $(OBJ_DIR)/poki_cli.o $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS)
-$(BUILD_DIR)/poki_test_%: poki_test_%.c $(LIB)
-	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) -lpthread
-test: debug
-	@$(MAKE) --no-print-directory MODE=debug dirs $(TEST_BINS)
-	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
-	@$(MAKE) --no-print-directory test-integration
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
+$(BIN_DIR)/poki_test_%: poki_test_%.c $(LIB)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
+test:
+	@$(MAKE) --no-print-directory MODE=debug _test
+	@$(MAKE) --no-print-directory MODE=debug _test-integration
 	@echo "All tests passed."
-test-integration: debug
+_test: dirs $(LIB) $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
+test-integration:
+	@$(MAKE) --no-print-directory MODE=debug _test-integration
+_test-integration: dirs $(DAEMON) $(CLI)
 	@echo "== tests/test_flow_ipc.py =="
 	@if command -v python3 >/dev/null 2>&1; then \
-		python3 tests/test_flow_ipc.py; \
+		POKI_BIN_DIR="$(BIN_DIR)" python3 tests/test_flow_ipc.py; \
 	else \
 		echo "python3 not found (skipping integration test)"; \
 	fi
 asan:
-	@$(MAKE) --no-print-directory MODE=asan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=asan _asan
+_asan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "ASan/UBSan tests passed."
 ubsan:
-	@$(MAKE) --no-print-directory MODE=ubsan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=ubsan _ubsan
+_ubsan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "UBSan tests passed."
 tsan:
-	@$(MAKE) --no-print-directory MODE=tsan dirs $(LIB) $(TEST_BINS)
+	@$(MAKE) --no-print-directory MODE=tsan _tsan
+_tsan: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_test.h'; \
+	@files='$(LIB_SRCS) poki_audio_alsa.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; \
 	  clang-format --dry-run --Werror $$files
 lint:
 	@echo "== lint =="
