@@ -9,61 +9,115 @@
  *
  * Layout:
  *
- *   +--------+--------+---------------------------+----+
- *   | len    | cap    | bytes ...                 | \0 |
- *   +--------+--------+---------------------------+----+
- *                      ^ data pointer returned/stored
+ *   pokiVstr (caller-owned)             heap buffer (owned by pokiVstr)
+ *   +------+-----+-----+                +-----------------------+----+
+ *   | data | len | cap | -------------> | bytes ... (len)       | \0 |
+ *   +------+-----+-----+                +-----------------------+----+
+ *                                       |<----------- cap ---------->|
  *
- * The struct owns its buffer. All mutation goes through this API.
+ * When empty and unallocated, `data` is NULL, `len` is 0, and `cap` is 0.
+ * The struct owns its buffer; all mutation goes through this API.
  */
 #ifndef POKI_VSTR_H
 #define POKI_VSTR_H
 
 #include "poki_common.h"
 
-#include <stddef.h>
 #include <stdarg.h>
+#include <stddef.h>
 
+/* =============================================================================
+ * Data structure
+ * ==========================================================================*/
+
+/* pokiVstr holds a growable, binary-safe, NUL-terminated byte string.
+ * Callers must call pokiVstrInit() before use and pokiVstrFree() when done. */
 typedef struct pokiVstr {
-    char *data; /* Heap buffer, always NUL-terminated when not NULL. */
-    size_t len; /* Bytes used, excluding NUL terminator. */
-    size_t cap; /* Allocated bytes, including room for NUL. */
+    char *data; /* Heap buffer; always NUL-terminated when non-NULL. Owned. */
+    size_t len; /* Bytes currently stored, excluding trailing NUL terminator. */
+    size_t cap; /* Total allocated bytes in `data`, including room for NUL. */
 } pokiVstr;
 
-/* Initialize an empty string (no allocation). */
+/* =============================================================================
+ * Lifecycle
+ * ==========================================================================*/
+
+/* Initialize `s` to the empty state without allocating memory.
+ *
+ * Arguments:  s is caller-owned storage (NULL is a safe no-op). */
 POKI_API void pokiVstrInit(pokiVstr *s);
 
-/* Free string storage and reset to empty. NULL is safe. */
+/* Release the heap buffer owned by `s` and reset all fields to empty.
+ *
+ * Arguments:  s may be NULL (no-op).
+ * Ownership:  frees s->data via pokiFree(). */
 POKI_API void pokiVstrFree(pokiVstr *s);
 
-/* Return current length in bytes. */
+/* =============================================================================
+ * Accessors
+ * ==========================================================================*/
+
+/* Return the number of bytes stored (excluding the trailing NUL).
+ *
+ * Arguments:  s may be NULL (returns 0). */
 POKI_API size_t pokiVstrLen(const pokiVstr *s);
 
-/* Return C string pointer (never NULL; returns "" for empty). */
+/* Return a NUL-terminated C string view of `s`.
+ *
+ * Arguments:  s may be NULL.
+ * Returns:    s->data when allocated, otherwise static "". Never NULL.
+ * Ownership:  borrowed pointer; invalidated by mutation or pokiVstrFree(). */
 POKI_API const char *pokiVstrCStr(const pokiVstr *s);
 
-/* Ensure capacity for at least `need` bytes plus NUL. */
+/* =============================================================================
+ * Mutation
+ * ==========================================================================*/
+
+/* Ensure `s` has room for at least `need` data bytes plus a NUL terminator.
+ *
+ * Arguments:  s is non-NULL; need is target byte count (excluding NUL).
+ * Returns:    POKI_OK, POKI_EINVAL on invalid arg/overflow, or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrReserve(pokiVstr *s, size_t need);
 
-/* Append `len` bytes (may contain NULs). */
+/* Append `len` raw bytes (may include embedded NUL bytes) to `s`.
+ *
+ * Arguments:  s is non-NULL; data is source buffer (may be NULL if len == 0).
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOMEM (leaving `s` unchanged). */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrAppendLen(pokiVstr *s, const void *data, size_t len);
 
-/* Append NUL-terminated string. */
+/* Append a NUL-terminated C string to `s`.
+ *
+ * Arguments:  s and cstr are non-NULL.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrAppend(pokiVstr *s, const char *cstr);
 
-/* Append one byte. */
+/* Append a single byte `c` to `s`.
+ *
+ * Arguments:  s is non-NULL; c is the byte to append.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrAppendChar(pokiVstr *s, char c);
 
-/* Set contents to `len` bytes. */
+/* Replace contents of `s` with `len` raw bytes while reusing capacity.
+ *
+ * Arguments:  s is non-NULL; data may be NULL only when len == 0.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrSetLen(pokiVstr *s, const void *data, size_t len);
 
-/* Set contents to C string. */
+/* Replace contents of `s` with a NUL-terminated C string.
+ *
+ * Arguments:  s and cstr are non-NULL.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiVstrSet(pokiVstr *s, const char *cstr);
 
-/* Clear contents but keep allocation. */
+/* Clear contents of `s` (len = 0) without freeing its heap buffer.
+ *
+ * Arguments:  s may be NULL (no-op). */
 POKI_API void pokiVstrClear(pokiVstr *s);
 
-/* Append printf-formatted text. */
+/* Append printf-formatted text to `s` using two-pass vsnprintf sizing.
+ *
+ * Arguments:  s and fmt are non-NULL; format args checked via POKI_PRINTF.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO (format error), or POKI_ENOMEM. */
 POKI_API POKI_WARN_UNUSED_RESULT POKI_PRINTF(2, 3) int pokiVstrAppendFmt(pokiVstr *s,
                                                                          const char *fmt, ...);
 

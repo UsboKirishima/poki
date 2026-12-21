@@ -35,7 +35,18 @@ static const struct pokiErrEntry err_table[] = {
     {POKI_ESTATE, "invalid state"}, {0, NULL} /* Terminator. */
 };
 
-/* Return a stable, human-readable string for a POKI_* status code. */
+/* Return a stable, human-readable string for a POKI_* status code.
+ *
+ * Scans err_table linearly until the NULL terminator is reached. Because the
+ * table holds only a handful of entries, linear search is simpler and easier
+ * to audit than indexing by negated error code.
+ *
+ * Arguments:  code is a POKI_OK (0) or negative POKI_E* value.
+ * Returns:    pointer to a static NUL-terminated description; never NULL.
+ *             Unrecognized codes return "unknown error".
+ * Ownership:  static read-only storage; caller must not free it.
+ * Threading:  safe to call from any thread (immutable table).
+ * Cost:       O(n) over err_table (small constant). */
 const char *pokiStrError(int code) {
     size_t i = 0;
 
@@ -50,7 +61,12 @@ const char *pokiStrError(int code) {
  * Version
  * ==========================================================================*/
 
-/* Return the poki version string. */
+/* Return the compile-time poki version string (e.g. "0.1.0-dev").
+ *
+ * Returns:    pointer to static version string; never NULL.
+ * Ownership:  static read-only storage; caller must not free it.
+ * Threading:  safe to call from any thread.
+ * Cost:       O(1). */
 const char *pokiVersion(void) {
     return POKI_VERSION_STRING;
 }
@@ -59,12 +75,19 @@ const char *pokiVersion(void) {
  * Panic / assert support
  * ==========================================================================*/
 
-/* Log an invariant violation and abort the process.
+/* Log an invariant violation to stderr and abort the process.
  *
- * This function is intentionally small and uses only async-signal-safer-ish
- * libc calls (fprintf/abort). It does not allocate and does not take locks.
+ * This function is intentionally minimal: it writes directly to stderr
+ * because the logging subsystem itself may be corrupted when an invariant
+ * fails. It does not allocate memory and does not acquire locks.
  * pokiAssert() is reserved for programmer errors; runtime failures must be
- * reported as POKI_E* codes instead. */
+ * returned as POKI_E* codes instead.
+ *
+ * Arguments:  msg describes the broken invariant (NULL becomes fallback text).
+ *             file is the source filename (NULL becomes "unknown").
+ *             line is the 1-based source line number.
+ * Returns:    never returns (calls abort()).
+ * Threading:  safe from any thread; writes directly to stderr. */
 POKI_NORETURN void pokiPanic(const char *msg, const char *file, int line) {
     const char *safe_msg = (msg != NULL) ? msg : "unknown panic";
     const char *safe_file = (file != NULL) ? file : "unknown";

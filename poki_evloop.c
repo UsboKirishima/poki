@@ -21,36 +21,56 @@
 #include <time.h>
 #include <unistd.h>
 
+/* =============================================================================
+ * Limits and internal structures
+ * ==========================================================================*/
+
+/* Maximum epoll events drained per epoll_wait() syscall. */
 #define POKI_EV_MAX 64
+
+/* Maximum concurrently registered file descriptors (includes wake and timers). */
 #define POKI_EV_MAX_FDS 256
+
+/* Maximum concurrently active one-shot timers. */
 #define POKI_EV_MAX_TIMERS 64
 
+/* One registered file-descriptor slot in pokiEvLoop.fds. */
 typedef struct pokiEvFd {
-    int used;
-    int fd;
-    unsigned events;
-    pokiEvFileFn fn;
-    void *user;
+    int used;        /* 1 when slot holds an active registration, 0 when free. */
+    int fd;          /* Registered descriptor (not owned by the loop). */
+    unsigned events; /* Requested POKI_EV_* bitmask. */
+    pokiEvFileFn fn; /* Callback invoked when fd becomes ready. */
+    void *user;      /* Opaque caller context passed to `fn`. */
 } pokiEvFd;
 
+/* One active monotonic one-shot timer slot in pokiEvLoop.timers. */
 typedef struct pokiEvTimer {
-    int used;
-    int id;
-    int fd;
-    pokiEvTimerFn fn;
-    void *user;
+    int used;         /* 1 when slot holds a live timerfd, 0 when free. */
+    int id;           /* Monotonically assigned positive timer identifier. */
+    int fd;           /* Owned timerfd descriptor (closed on cancel/free). */
+    pokiEvTimerFn fn; /* Callback invoked once when timer expires. */
+    void *user;       /* Opaque caller context passed to `fn`. */
 } pokiEvTimer;
 
+/* Concrete event-loop state (opaque in poki_evloop.h). */
 struct pokiEvLoop {
-    int epfd;
-    int wake_fd;
-    int running;
-    int stop;
-    int next_timer_id;
-    pokiEvFd fds[POKI_EV_MAX_FDS];
-    pokiEvTimer timers[POKI_EV_MAX_TIMERS];
+    int epfd;                               /* Owned epoll instance fd. */
+    int wake_fd;                            /* Owned eventfd used to wake epoll_wait. */
+    int running;                            /* 1 while executing pokiEvLoopRun(). */
+    int stop;                               /* Set to 1 by pokiEvLoopStop() to exit. */
+    int next_timer_id;                      /* Next ID assigned to a new timer (>= 1). */
+    pokiEvFd fds[POKI_EV_MAX_FDS];          /* Fixed table of fd handler slots. */
+    pokiEvTimer timers[POKI_EV_MAX_TIMERS]; /* Fixed table of active timer slots. */
 };
 
+/* =============================================================================
+ * Internal helpers
+ * ==========================================================================*/
+
+/* Find the active fd slot matching `fd`.
+ *
+ * Arguments:  loop is non-NULL; fd is descriptor to search for.
+ * Returns:    pointer to matching pokiEvFd slot, or NULL if not registered. */
 static pokiEvFd *findFd(pokiEvLoop *loop, int fd) {
     int i = 0;
     for (i = 0; i < POKI_EV_MAX_FDS; i++) {
@@ -59,6 +79,10 @@ static pokiEvFd *findFd(pokiEvLoop *loop, int fd) {
     return NULL;
 }
 
+/* Return the first free slot in `loop->fds`, or NULL when the table is full.
+ *
+ * Arguments:  loop is non-NULL.
+ * Returns:    pointer to unused pokiEvFd slot, or NULL if POKI_EV_MAX_FDS used. */
 static pokiEvFd *allocFd(pokiEvLoop *loop) {
     int i = 0;
     for (i = 0; i < POKI_EV_MAX_FDS; i++) {
@@ -67,6 +91,9 @@ static pokiEvFd *allocFd(pokiEvLoop *loop) {
     return NULL;
 }
 
+/* Internal fd callback that drains the eventfd counter after a wakeup.
+ *
+ * Arguments:  loop, events, user are unused; fd is loop->wake_fd. */
 static void wakeHandler(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     uint64_t v = 0;
     ssize_t n = 0;
@@ -79,6 +106,17 @@ static void wakeHandler(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     (void)n;
 }
 
+/* =============================================================================
+ * Lifecycle
+ * ==========================================================================*/
+
+/* Allocate and initialize an epoll event loop with an internal wake eventfd.
+ *
+ * Uses CLOEXEC on all created descriptors so exec'd children never inherit
+ * internal loop fds.
+ *
+ * Returns:    initialized pokiEvLoop, or NULL on OOM or syscall error.
+ * Ownership:  caller frees with pokiEvLoopFree(). */
 pokiEvLoop *pokiEvLoopCreate(void) {
     pokiEvLoop *loop = (pokiEvLoop *)pokiMalloc(sizeof(*loop));
     if (loop == NULL) return NULL;
@@ -104,6 +142,9 @@ pokiEvLoop *pokiEvLoopCreate(void) {
     return loop;
 }
 
+/* Close all loop-owned timer, wake, and epoll descriptors and free `loop`.
+ *
+ * Arguments:  loop may be NULL (no-op). Caller-owned fds remain open. */
 void pokiEvLoopFree(pokiEvLoop *loop) {
     int i = 0;
     if (loop == NULL) return;
@@ -122,6 +163,16 @@ void pokiEvLoopFree(pokiEvLoop *loop) {
     pokiFree(loop);
 }
 
+/* =============================================================================
+ * File descriptor registration
+ * ==========================================================================*/
+
+/* Add `fd` to the epoll set and store its handler in `loop->fds`.
+ *
+ * Arguments:  loop is non-NULL; fd >= 0; events is POKI_EV_* mask; fn is
+ *             non-NULL callback; user is opaque pointer forwarded to `fn`.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EBUSY (already added), POKI_EFULL,
+ *             or POKI_EIO (epoll_ctl failure). */
 int pokiEvLoopAddFd(pokiEvLoop *loop, int fd, unsigned events, pokiEvFileFn fn, void *user) {
     struct epoll_event ev;
     pokiEvFd *slot = NULL;
@@ -142,6 +193,10 @@ int pokiEvLoopAddFd(pokiEvLoop *loop, int fd, unsigned events, pokiEvFileFn fn, 
     return POKI_OK;
 }
 
+/* Remove `fd` from epoll and clear its handler slot (does not close `fd`).
+ *
+ * Arguments:  loop is non-NULL; fd >= 0.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOTFOUND. */
 int pokiEvLoopDelFd(pokiEvLoop *loop, int fd) {
     pokiEvFd *slot = NULL;
     if (loop == NULL || fd < 0) return POKI_EINVAL;
@@ -156,6 +211,14 @@ int pokiEvLoopDelFd(pokiEvLoop *loop, int fd) {
     return POKI_OK;
 }
 
+/* =============================================================================
+ * One-shot monotonic timers
+ * ==========================================================================*/
+
+/* Internal fd handler invoked when a timerfd fires; dispatches and frees it.
+ *
+ * Arguments:  loop is owning loop; fd is timerfd; events is unused; user
+ *             points to the pokiEvTimer slot. */
 static void timerFdHandler(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     pokiEvTimer *t = (pokiEvTimer *)user;
     uint64_t expirations = 0;
@@ -169,6 +232,13 @@ static void timerFdHandler(pokiEvLoop *loop, int fd, unsigned events, void *user
     (void)pokiEvLoopDelTimer(loop, t->id);
 }
 
+/* Arm a CLOCK_MONOTONIC one-shot timer firing after `after_ms` milliseconds.
+ *
+ * Maps `after_ms == 0` to 1 ns because timerfd_settime() treats a zero
+ * it_value as disarming the timer.
+ *
+ * Arguments:  loop and fn are non-NULL; after_ms is delay; user is opaque.
+ * Returns:    positive timer_id on success, or -1 on error / full table. */
 int pokiEvLoopAddTimer(pokiEvLoop *loop, uint64_t after_ms, pokiEvTimerFn fn, void *user) {
     struct itimerspec its;
     pokiEvTimer *t = NULL;
@@ -205,6 +275,10 @@ int pokiEvLoopAddTimer(pokiEvLoop *loop, uint64_t after_ms, pokiEvTimerFn fn, vo
     return t->id;
 }
 
+/* Cancel a timer, remove its fd from epoll, close the timerfd, and clear slot.
+ *
+ * Arguments:  loop is non-NULL; timer_id was returned by pokiEvLoopAddTimer().
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_ENOTFOUND. */
 int pokiEvLoopDelTimer(pokiEvLoop *loop, int timer_id) {
     int i = 0;
     if (loop == NULL) return POKI_EINVAL;
@@ -223,6 +297,18 @@ int pokiEvLoopDelTimer(pokiEvLoop *loop, int timer_id) {
     return POKI_ENOTFOUND;
 }
 
+/* =============================================================================
+ * Wakeup, run loop, and signal helper
+ * ==========================================================================*/
+
+/* Write 1 to the internal eventfd so a blocked epoll_wait() returns promptly.
+ *
+ * Treats EAGAIN as success because the eventfd counter is already non-zero and
+ * epoll_wait() will wake on the pending value anyway.
+ *
+ * Arguments:  loop is non-NULL.
+ * Returns:    POKI_OK, POKI_EINVAL, or POKI_EIO.
+ * Threading:  safe from other threads or async-signal handlers. */
 int pokiEvLoopWake(pokiEvLoop *loop) {
     uint64_t v = 1;
     ssize_t n = 0;
@@ -232,6 +318,9 @@ int pokiEvLoopWake(pokiEvLoop *loop) {
     return POKI_OK;
 }
 
+/* Signal pokiEvLoopRun() to exit and wake epoll_wait() if blocked.
+ *
+ * Arguments:  loop may be NULL (no-op). */
 void pokiEvLoopStop(pokiEvLoop *loop) {
     if (loop == NULL) return;
     loop->stop = 1;
@@ -240,6 +329,13 @@ void pokiEvLoopStop(pokiEvLoop *loop) {
     }
 }
 
+/* Block in epoll_wait() dispatching ready handlers until stopped.
+ *
+ * Retries automatically on EINTR so unrelated signals do not abort the loop.
+ *
+ * Arguments:  loop is non-NULL.
+ * Returns:    POKI_OK on clean stop, POKI_EINVAL, or POKI_EIO on epoll error.
+ * Threading:  main thread only (not re-entrant). */
 int pokiEvLoopRun(pokiEvLoop *loop) {
     struct epoll_event events[POKI_EV_MAX];
     if (loop == NULL) return POKI_EINVAL;
@@ -266,8 +362,11 @@ int pokiEvLoopRun(pokiEvLoop *loop) {
     return POKI_OK;
 }
 
-/* Create a signalfd for the given signals and block them in the process.
- * Returns fd >= 0 on success, -1 on error. Caller registers fd with AddFd. */
+/* Block `signals` in the process signal mask and return a signalfd for them.
+ *
+ * Arguments:  signals is an array of `count` (> 0) POSIX signal numbers.
+ * Returns:    non-blocking CLOEXEC signalfd >= 0 on success, or -1 on error.
+ * Ownership:  caller registers the fd with pokiEvLoopAddFd() and closes it. */
 int pokiEvLoopCreateSignalFd(const int *signals, size_t count) {
     sigset_t mask;
     int fd = -1;

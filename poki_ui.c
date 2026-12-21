@@ -13,6 +13,16 @@
 #include <string.h>
 #include <unistd.h>
 
+/* =============================================================================
+ * Capability detection
+ * ==========================================================================*/
+
+/* Detect terminal color support from NO_COLOR, TERM, COLORTERM, and isatty().
+ *
+ * Honors https://no-color.org (any present NO_COLOR disables color) and avoids
+ * emitting ANSI escapes when stdout is redirected to a pipe or file.
+ *
+ * Returns:    one of POKI_UI_COLOR_*. */
 static int detectColorMode(void) {
     const char *term = getenv("TERM");
     const char *colorterm = getenv("COLORTERM");
@@ -26,6 +36,9 @@ static int detectColorMode(void) {
     return POKI_UI_COLOR_NONE;
 }
 
+/* Detect UTF-8 glyph support from LC_ALL, LC_CTYPE, LANG, and TERM.
+ *
+ * Returns:    POKI_UI_GLYPH_UTF8 or POKI_UI_GLYPH_ASCII. */
 static int detectGlyphMode(void) {
     const char *term = getenv("TERM");
     const char *ctype = getenv("LC_ALL");
@@ -36,6 +49,13 @@ static int detectGlyphMode(void) {
     return POKI_UI_GLYPH_ASCII;
 }
 
+/* =============================================================================
+ * Lifecycle and configuration
+ * ==========================================================================*/
+
+/* Populate `ui` by auto-detecting TTY status, color mode, and glyph mode.
+ *
+ * Arguments:  ui may be NULL (no-op). */
 void pokiUiInit(pokiUi *ui) {
     if (ui == NULL) return;
     ui->is_tty = isatty(STDOUT_FILENO) ? 1 : 0;
@@ -43,16 +63,30 @@ void pokiUiInit(pokiUi *ui) {
     ui->glyph_mode = detectGlyphMode();
 }
 
+/* Force `ui->color_mode` to `mode`.
+ *
+ * Arguments:  ui may be NULL (no-op); mode is a POKI_UI_COLOR_* value. */
 void pokiUiSetColorMode(pokiUi *ui, int mode) {
     if (ui == NULL) return;
     ui->color_mode = mode;
 }
 
+/* Force `ui->glyph_mode` to `mode`.
+ *
+ * Arguments:  ui may be NULL (no-op); mode is a POKI_UI_GLYPH_* value. */
 void pokiUiSetGlyphMode(pokiUi *ui, int mode) {
     if (ui == NULL) return;
     ui->glyph_mode = mode;
 }
 
+/* =============================================================================
+ * ANSI styling helpers
+ * ==========================================================================*/
+
+/* Return the ANSI SGR color prefix for a status tag (`ok`, `info`, etc.).
+ *
+ * Arguments:  ui controls whether color is enabled; kind is non-NULL tag name.
+ * Returns:    static escape sequence or "" when color is disabled/unknown. */
 static const char *kindColor(const pokiUi *ui, const char *kind) {
     if (ui == NULL || ui->color_mode == POKI_UI_COLOR_NONE) return "";
     if (strcmp(kind, "ok") == 0) return "\033[32m";
@@ -63,11 +97,22 @@ static const char *kindColor(const pokiUi *ui, const char *kind) {
     return "";
 }
 
+/* Return the ANSI reset escape sequence when color is active, else "".
+ *
+ * Arguments:  ui controls whether color is enabled (NULL disables color). */
 static const char *colorReset(const pokiUi *ui) {
     if (ui == NULL || ui->color_mode == POKI_UI_COLOR_NONE) return "";
     return "\033[0m";
 }
 
+/* =============================================================================
+ * Buffer-based renderers
+ * ==========================================================================*/
+
+/* Append a formatted status line (`[kind] text\n`) into `out`.
+ *
+ * Arguments:  ui controls color (NULL renders plain); out, kind, text non-NULL.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO, or POKI_ENOMEM. */
 int pokiUiRenderMsg(const pokiUi *ui, pokiVstr *out, const char *kind, const char *text) {
     const char *c = NULL;
     const char *r = NULL;
@@ -77,6 +122,14 @@ int pokiUiRenderMsg(const pokiUi *ui, pokiVstr *out, const char *kind, const cha
     return pokiVstrAppendFmt(out, "%s[%s]%s %s\n", c, kind, r, text);
 }
 
+/* Append an aligned two-column key/value table into `out`.
+ *
+ * Computes the widest key in pass 1, then pads each key in pass 2 so values
+ * start at a consistent column. NULL cell strings are rendered as "".
+ *
+ * Arguments:  ui is reserved (may be NULL); out is non-NULL; rows contains
+ *             `2 * row_count` pointers (key, value pairs).
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO, or POKI_ENOMEM. */
 int pokiUiRenderTable(const pokiUi *ui, pokiVstr *out, const char *const *rows, size_t row_count) {
     size_t i = 0;
     size_t max0 = 0;
@@ -95,6 +148,11 @@ int pokiUiRenderTable(const pokiUi *ui, pokiVstr *out, const char *const *rows, 
     return POKI_OK;
 }
 
+/* Append one spinner frame (`\r<glyph> <text>`) into `out`.
+ *
+ * Arguments:  ui selects glyph table (may be NULL); out and text are non-NULL;
+ *             frame is incremented by the caller and wrapped mod 4.
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO, or POKI_ENOMEM. */
 int pokiUiRenderSpinner(const pokiUi *ui, pokiVstr *out, unsigned frame, const char *text) {
     static const char *ascii[] = {"|", "/", "-", "\\"};
     static const char *utf8[] = {"|", "/", "-", "\\"}; /* keep ASCII-safe in source */
@@ -105,6 +163,14 @@ int pokiUiRenderSpinner(const pokiUi *ui, pokiVstr *out, unsigned frame, const c
     return pokiVstrAppendFmt(out, "\r%s %s", glyph, text);
 }
 
+/* Append a simple ASCII-framed box with a title line and body line into `out`.
+ *
+ * Width is max(strlen(title), strlen(body), 20) so short messages still look
+ * balanced.
+ *
+ * Arguments:  ui selects glyph mode (may be NULL); out is non-NULL; title and
+ *             body may be NULL (rendered as empty lines).
+ * Returns:    POKI_OK, POKI_EINVAL, POKI_EIO, or POKI_ENOMEM. */
 int pokiUiRenderBox(const pokiUi *ui, pokiVstr *out, const char *title, const char *body) {
     int ascii = (ui == NULL || ui->glyph_mode == POKI_UI_GLYPH_ASCII);
     const char *tl = ascii ? "+" : "+";

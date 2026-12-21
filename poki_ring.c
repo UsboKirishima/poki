@@ -18,7 +18,14 @@
  * Helpers
  * ==========================================================================*/
 
-/* Round up to next power of two (minimum 2). */
+/* Round `v` up to the smallest power of two >= `v` (minimum 2).
+ *
+ * A power-of-two capacity lets pokiRingPush()/pokiRingPop() wrap indexes with
+ * a bitwise mask (`idx & r->mask`) instead of a slower modulo instruction.
+ *
+ * Arguments:  v is the minimum requested capacity in bytes.
+ * Returns:    power of two >= v, or the largest representable power of two on
+ *             size_t overflow (caller checks `cap >= min_cap`). */
 static size_t ringRoundPow2(size_t v) {
     size_t p = 1;
 
@@ -30,7 +37,7 @@ static size_t ringRoundPow2(size_t v) {
         p = next;
         if (p == ((size_t)1 << ((sizeof(size_t) * 8) - 1))) break;
     }
-    /* p is power of two >= original v-1 maybe not enough; compute properly */
+    /* Recompute cleanly from 1 so p is the smallest power of two >= original v. */
     p = 1;
     v++;
     while (p < v) {
@@ -45,6 +52,13 @@ static size_t ringRoundPow2(size_t v) {
  * Create / free
  * ==========================================================================*/
 
+/* Allocate a lock-free SPSC ring holding at least `min_cap` bytes.
+ *
+ * Arguments:  min_cap is the requested minimum capacity (> 0).
+ * Returns:    initialized pokiRing pointer, or NULL on invalid arg, overflow,
+ *             or OOM.
+ * Ownership:  caller must release with pokiRingFree().
+ * Errors:     cleans up partial allocation if backing buffer alloc fails. */
 pokiRing *pokiRingCreate(size_t min_cap) {
     pokiRing *r = NULL;
     size_t cap = 0;
@@ -70,6 +84,10 @@ pokiRing *pokiRingCreate(size_t min_cap) {
     return r;
 }
 
+/* Free a pokiRing and its backing storage.
+ *
+ * Arguments:  r may be NULL (no-op).
+ * Threading:  call only after producer and consumer threads have stopped. */
 void pokiRingFree(pokiRing *r) {
     if (r == NULL) return;
     pokiFree(r->buf);
@@ -94,9 +112,11 @@ void pokiRingFree(pokiRing *r) {
  *           ^               ^
  *           tail            head
  *
- * Returns the number of bytes actually stored, which is less than `len` when
- * the ring is full. The remainder is counted in `overruns`: the audio callback
- * must never wait, so dropping (and counting) is the only correct option. */
+ * Arguments:  r is the ring; src points to `len` bytes to copy.
+ * Returns:    number of bytes actually stored (less than `len` when the ring is
+ *             full; the remainder is counted in `overruns`). Returns 0 on NULL
+ *             args, len == 0, or full ring.
+ * Threading:  single producer only; real-time safe. */
 size_t pokiRingPush(pokiRing *r, const void *src, size_t len) {
     size_t head = 0;
     size_t tail = 0;
@@ -128,9 +148,15 @@ size_t pokiRingPush(pokiRing *r, const void *src, size_t len) {
     return len;
 }
 
-/* Pop up to `len` bytes from the ring. Only the consumer thread may call.
+/* Pop up to `len` bytes from the ring into `dst`.
  *
- * Returns the number of bytes read (0 when empty). */
+ * Performs at most two memcpy calls to handle wrap-around past the end of
+ * r->buf, then publishes the updated `tail` with release semantics so the
+ * producer sees the newly freed room.
+ *
+ * Arguments:  r is the ring; dst is caller-owned storage of at least `len`.
+ * Returns:    number of bytes copied (0 when empty or on NULL/zero args).
+ * Threading:  single consumer only; real-time safe. */
 size_t pokiRingPop(pokiRing *r, void *dst, size_t len) {
     size_t head = 0;
     size_t tail = 0;
@@ -162,6 +188,10 @@ size_t pokiRingPop(pokiRing *r, void *dst, size_t len) {
  * Introspection
  * ==========================================================================*/
 
+/* Return an approximate count of unread bytes currently in `r`.
+ *
+ * Arguments:  r may be NULL (returns 0).
+ * Threading:  safe from any thread; head/tail may advance between loads. */
 size_t pokiRingUsed(const pokiRing *r) {
     size_t head = 0;
     size_t tail = 0;
@@ -171,16 +201,25 @@ size_t pokiRingUsed(const pokiRing *r) {
     return head - tail;
 }
 
+/* Return an approximate count of free bytes available for writing.
+ *
+ * Arguments:  r may be NULL (returns 0). */
 size_t pokiRingFreeSpace(const pokiRing *r) {
     if (r == NULL) return 0;
     return r->cap - pokiRingUsed(r);
 }
 
+/* Return the cumulative byte count dropped because the ring was full.
+ *
+ * Arguments:  r may be NULL (returns 0). */
 size_t pokiRingOverruns(const pokiRing *r) {
     if (r == NULL) return 0;
     return atomic_load_explicit(&r->overruns, memory_order_relaxed);
 }
 
+/* Return the total fixed capacity of `r->buf` in bytes.
+ *
+ * Arguments:  r may be NULL (returns 0). */
 size_t pokiRingCap(const pokiRing *r) {
     if (r == NULL) return 0;
     return r->cap;
