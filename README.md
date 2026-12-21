@@ -20,6 +20,11 @@
 - **Experimental (Phase 2):** push-to-talk capture with `poki listen`, an
   energy-based VAD with adaptive noise floor and hangover, a deterministic
   `fake` file backend for hermetic tests, and an optional ALSA backend.
+- **Experimental (auth):** `poki_auth`/`poki_provider` store provider API
+  keys in a dedicated `0600` credentials file and resolve auth headers for
+  OpenAI, Claude (Anthropic), Gemini, DeepSeek, Grok (xAI), and local
+  OpenAI-compatible LLM servers. Managed with `poki auth list|set|remove|path`;
+  cloud requests remain opt-in and are not implemented yet.
 - **Planned:** offline speech-to-text and text-to-speech.
 - **Planned:** deterministic intent matching and action dispatch.
 - **Phase 1 runtime core:** `libpoki` static library, `pokid` daemon (startup
@@ -91,9 +96,18 @@ Start the daemon in one terminal (foreground) and talk to it from another:
 ./build/poki listen
 ./build/pokid --config /path/to/poki.conf
 ./build/poki listen
+./build/poki auth list
+printf 'sk-...\n' | ./build/poki auth set openai
+./build/poki auth remove openai
 ./build/poki doctor
 ./build/poki --json status
 ```
+
+`poki auth set <provider>` reads the secret from stdin (never argv) and writes
+`$XDG_CONFIG_HOME/poki/credentials` with mode `0600`. Supported provider ids
+are `openai`, `anthropic` (alias `claude`), `gemini`, `deepseek`, `xai`
+(alias `grok`), and `local`; see `docs/AUTH.md` for header schemes and
+environment fallbacks.
 
 `poki listen` is push-to-talk capture: it asks the daemon to open the configured
 backend, converts incoming audio to 16 kHz mono, runs the energy VAD, and

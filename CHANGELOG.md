@@ -23,6 +23,11 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `poki_capture`: lock-free backend callback -> SPSC ring -> streaming PCM converter -> VAD pipeline with non-blocking eventfd wakeup, frame-aligned overflow dropping, stats, and EOS handling.
   - Daemon/CLI push-to-talk: `LISTEN_START`/`LISTEN_STOP`/`LISTEN_STATUS` IPC, `poki listen` command, and `audio.*`, `vad.*`, `listen.timeout_ms` config keys documented in `poki.conf.example` and checked by `make docs-check`. Sessions end on speech end, backend EOS, timeout, mute, or shutdown; capture is opened lazily and released when idle.
   - `tests/test_flow_ipc.py` now exercises push-to-talk capture with a deterministic fake PCM fixture, restart, silence-only EOS, JSON output, muted rejection, and invalid-config rejection.
+- Authentication and provider credentials:
+  - `poki_auth`: dedicated `0600` credentials file under `$XDG_CONFIG_HOME/poki/credentials`, strict permission/owner/regular-file checks, atomic `mkstemp` + `fsync` + `rename` saves, strict line format, secret validation, masking, and secure wiping.
+  - `poki_provider`: registry and auth resolution for `openai`, `anthropic`/`claude`, `gemini`, `deepseek`, `xai`/`grok`, and local OpenAI-compatible LLM servers, with env fallbacks (`OPENAI_API_KEY`, etc.) and provider-specific header formatting (Gemini header instead of URL key, Anthropic version header).
+  - CLI: `poki auth list|set|remove|path`, JSON output for `list`, stdin-only secret input with TTY echo suppression, and integration tests covering storage, masking, env fallback, removal, malformed input, and loose-permission rejection.
+  - `docs/AUTH.md` documents the provider table, storage format, resolution precedence, and future HTTP client contract.
 
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.
