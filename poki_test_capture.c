@@ -106,6 +106,7 @@ static int test_create_errors(void) {
     pokiCaptureConfigInit(&cfg);
     ASSERT_NULL(cfg.backend);
     ASSERT_TRUE(cfg.ring_cap_bytes == 0);
+    ASSERT_TRUE(cfg.utterance_max_samples == 0);
 
     cfg.backend = "nope";
     ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_ENOTFOUND);
@@ -124,10 +125,22 @@ static int test_create_errors(void) {
     cfg.ring_cap_bytes = (16u * 1024u * 1024u) + 1u;
     ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_EINVAL);
     ASSERT_NULL(cap);
+    cfg.ring_cap_bytes = 0;
+    cfg.utterance_max_samples = POKI_CAPTURE_MAX_UTTERANCE_SAMPLES + 1u;
+    ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_EINVAL);
+    ASSERT_NULL(cap);
 
     ASSERT_EQ(pokiCaptureFd(NULL), -1);
     ASSERT_STR_EQ(pokiCaptureBackendName(NULL), "none");
     ASSERT_NULL(pokiCaptureFormat(NULL));
+    {
+        size_t samples = 99;
+        int truncated = 99;
+        ASSERT_NULL(pokiCaptureUtterance(NULL, &samples, &truncated));
+        ASSERT_EQ(samples, 0);
+        ASSERT_EQ(truncated, 0);
+        ASSERT_NULL(pokiCaptureUtterance(NULL, NULL, NULL));
+    }
     ASSERT_EQ(pokiCaptureStart(NULL), POKI_EINVAL);
     ASSERT_EQ(pokiCaptureStop(NULL), POKI_EINVAL);
     memset(&stats, 0xAA, sizeof(stats));
@@ -159,6 +172,7 @@ static int test_canonical_pipeline_and_restart(void) {
     cfg.backend = "fake";
     cfg.source = path;
     cfg.vad = &vad;
+    cfg.utterance_max_samples = (size_t)SAMPLES;
 
     ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_OK);
     ASSERT_NOT_NULL(cap);
@@ -195,11 +209,62 @@ static int test_canonical_pipeline_and_restart(void) {
         ASSERT_EQ(stats.speech_active, 0);
         ASSERT_EQ(stats.speech_detected, 1);
         ASSERT_EQ(stats.eos, 1);
+        ASSERT_EQ(stats.utterance_samples, SAMPLES);
+        ASSERT_EQ(stats.utterance_truncated, 0);
+        {
+            size_t samples = 0;
+            int truncated = 1;
+            const int16_t *utter = pokiCaptureUtterance(cap, &samples, &truncated);
+            ASSERT_NOT_NULL(utter);
+            ASSERT_EQ(samples, SAMPLES);
+            ASSERT_EQ(truncated, 0);
+            ASSERT_TRUE(memcmp(utter, fixture, sizeof(fixture)) == 0);
+        }
 
         ASSERT_EQ(pokiCaptureStop(cap), POKI_OK);
         ASSERT_EQ(pokiCaptureStop(cap), POKI_ESTATE);
     }
 
+    pokiCaptureFree(cap);
+    unlink(path);
+    return 0;
+}
+
+static int test_utterance_truncation(void) {
+    enum { FRAMES = 30, SAMPLES = FRAMES * (int)POKI_VAD_FRAME_SAMPLES };
+    int16_t fixture[SAMPLES];
+    char path[64];
+    pokiCaptureConfig cfg;
+    pokiVadConfig vad;
+    pokiCapture *cap = NULL;
+    pokiCaptureStats stats;
+    unsigned events = 0;
+    const int16_t *utter = NULL;
+    size_t samples = 0;
+    int truncated = 0;
+
+    fillCanonicalFixture(fixture);
+    ASSERT_EQ(writeTempFile(path, sizeof(path), fixture, sizeof(fixture)), 0);
+    fillVadConfig(&vad);
+
+    pokiCaptureConfigInit(&cfg);
+    cfg.backend = "fake";
+    cfg.source = path;
+    cfg.vad = &vad;
+    /* Room for exactly one 20 ms frame: later frames set truncation. */
+    cfg.utterance_max_samples = POKI_VAD_FRAME_SAMPLES;
+    ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_OK);
+    ASSERT_EQ(pokiCaptureStart(cap), POKI_OK);
+    ASSERT_EQ(drainUntilEos(cap, &events), 0);
+    utter = pokiCaptureUtterance(cap, &samples, &truncated);
+    ASSERT_NOT_NULL(utter);
+    ASSERT_EQ(samples, POKI_VAD_FRAME_SAMPLES);
+    ASSERT_EQ(truncated, 1);
+    ASSERT_TRUE(memcmp(utter, fixture, POKI_VAD_FRAME_SAMPLES * sizeof(int16_t)) == 0);
+    pokiCaptureGetStats(cap, &stats);
+    ASSERT_EQ(stats.utterance_samples, POKI_VAD_FRAME_SAMPLES);
+    ASSERT_EQ(stats.utterance_truncated, 1);
+    ASSERT_EQ(pokiCaptureStop(cap), POKI_OK);
     pokiCaptureFree(cap);
     unlink(path);
     return 0;
@@ -302,6 +367,7 @@ static int test_stereo_48k_conversion(void) {
 int main(void) {
     TEST(test_create_errors);
     TEST(test_canonical_pipeline_and_restart);
+    TEST(test_utterance_truncation);
     TEST(test_overflow_drops_whole_chunks);
     TEST(test_stereo_48k_conversion);
     TEST_SUMMARY();

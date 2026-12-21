@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Integration test: start pokid with temp runtime dir and exercise CLI.
-import os, struct, subprocess, tempfile, time, signal, pathlib, stat
+import json, os, struct, subprocess, tempfile, time, signal, pathlib, stat
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN_DIR = pathlib.Path(os.environ.get('POKI_BIN_DIR', ROOT / 'build'))
@@ -43,6 +43,19 @@ def stop_daemon(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         raise SystemExit('daemon did not exit on SIGTERM')
+    return proc.stdout.read() if proc.stdout else ''
+
+
+def write_test_model(path, label):
+    """Write a minimal valid native STT model: 26 -> 1 softmax, label fixed."""
+    label_bytes = label.encode('utf-8')
+    data = b'POKISTT1'
+    data += struct.pack('<IIII', 1, 26, 1, 1)       # version, features, labels, layers
+    data += struct.pack('<III', 26, 1, 2)           # 26 -> 1, softmax
+    data += struct.pack('<H', len(label_bytes)) + label_bytes
+    data += struct.pack('<f', 0.0)                  # bias
+    data += struct.pack('<26f', *([0.0] * 26))      # weights
+    path.write_bytes(data)
 
 
 def test_listen():
@@ -101,6 +114,66 @@ def test_listen():
             stop_daemon(proc)
 
 
+def test_listen_with_stt():
+    """Transcribe through the native engine and check JSON escaping/privacy."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        tmp = pathlib.Path(td)
+        fixture = tmp / 'fixture.pcm'
+        write_fixture(fixture, True)
+        model = tmp / 'model.bin'
+        label = 'say "hello"'
+        write_test_model(model, label)
+        conf = tmp / 'poki.conf'
+        conf.write_text(
+            'audio.backend fake\n'
+            f'audio.device {fixture}\n'
+            'audio.sample_rate 16000\n'
+            'audio.channels 1\n'
+            'audio.format s16le\n'
+            'vad.calibration_ms 40\n'
+            'vad.min_speech_ms 40\n'
+            'vad.hangover_ms 100\n'
+            'vad.adapt_noise no\n'
+            'listen.timeout_ms 5000\n'
+            'stt.engine native\n'
+            f'stt.model {model}\n'
+            'stt.min_confidence 50\n'
+        )
+        proc, sock = start_daemon(env, ['--config', str(conf)])
+        try:
+            p = run([str(POKI), '--json', 'listen'], env)
+            obj = json.loads(p.stdout)
+            assert obj['ok'] is True, obj
+            assert obj['text'] == label, obj
+            assert 'result=speech' in obj['response'], obj
+            assert 'stt=ok' in obj['response'], obj
+            assert 'confidence=100' in obj['response'], obj
+            assert 'utterance_samples=9600' in obj['response'], obj
+
+            p = run([str(POKI), 'listen'], env)
+            assert 'text=' + label in p.stdout, p.stdout
+            p = run([str(POKI), 'status'], env)
+            assert 'stt=ok' in p.stdout and 'confidence=100' in p.stdout, p.stdout
+        finally:
+            log = stop_daemon(proc)
+        # INFO logs are the default; transcripts must not appear there.
+        assert label not in log, log
+
+
+def test_invalid_stt_engine_config():
+    """An unknown stt.engine must fail startup with a clear message."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        conf = pathlib.Path(td) / 'bad-stt.conf'
+        conf.write_text('stt.engine bogus\n')
+        p = run([str(POKID), '--config', str(conf)], env, check=False)
+        assert p.returncode != 0
+        assert 'stt.engine' in p.stdout, p.stdout
+
+
 def test_invalid_audio_config():
     """An invalid audio.format must fail startup with a clear message."""
     with tempfile.TemporaryDirectory() as td:
@@ -111,6 +184,71 @@ def test_invalid_audio_config():
         p = run([str(POKID), '--config', str(conf)], env, check=False)
         assert p.returncode != 0
         assert 'audio.format' in p.stdout, p.stdout
+
+
+def test_auth_cli():
+    """Exercise credential storage and masking through the CLI (no daemon)."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_CONFIG_HOME'] = td
+        for var in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY',
+                    'DEEPSEEK_API_KEY', 'XAI_API_KEY', 'POKI_LOCAL_API_KEY'):
+            env.pop(var, None)
+        cred_dir = pathlib.Path(td) / 'poki'
+        cred_file = cred_dir / 'credentials'
+
+        p = run([str(POKI), 'auth', 'path'], env)
+        assert str(cred_file) in p.stdout, p.stdout
+        p = run([str(POKI), 'auth', 'list'], env)
+        assert 'missing' in p.stdout, p.stdout
+        assert 'not-required' in p.stdout, p.stdout
+
+        secret = 'sk-test-secret-123456'
+        p = subprocess.run([str(POKI), 'auth', 'set', 'openai'], env=env,
+                           input=secret + '\n', stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        assert p.returncode == 0, p.stdout
+        assert secret not in p.stdout, p.stdout
+        assert stat.S_IMODE(cred_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(cred_dir.stat().st_mode) == 0o700
+        assert f'provider openai api_key {secret}' in cred_file.read_text()
+
+        p = run([str(POKI), 'auth', 'list'], env)
+        assert 'configured (file, bearer, ****3456)' in p.stdout, p.stdout
+        p = run([str(POKI), '--json', 'auth', 'list'], env)
+        assert '"id":"openai"' in p.stdout and '"source":"file"' in p.stdout, p.stdout
+
+        # Claude alias stores under the canonical anthropic id.
+        p = subprocess.run([str(POKI), 'auth', 'set', 'claude'], env=env,
+                           input='sk-ant-secret-abcdef\n', stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        assert p.returncode == 0, p.stdout
+        assert 'provider anthropic api_key sk-ant-secret-abcdef' in cred_file.read_text()
+
+        # Environment fallback is visible when the file has no entry.
+        env_env = env.copy()
+        env_env['GEMINI_API_KEY'] = 'gem-env-secret-7890'
+        p = run([str(POKI), '--json', 'auth', 'list'], env_env)
+        assert '"id":"gemini"' in p.stdout and '"source":"env"' in p.stdout, p.stdout
+
+        p = run([str(POKI), 'auth', 'remove', 'openai'], env)
+        assert 'removed credentials for openai' in p.stdout, p.stdout
+        assert 'provider openai' not in cred_file.read_text()
+        p = run([str(POKI), 'auth', 'remove', 'openai'], env)
+        assert 'no stored credentials for openai' in p.stdout, p.stdout
+
+        # Unknown provider and malformed stdin keys fail.
+        p = run([str(POKI), 'auth', 'set', 'bogus'], env, check=False)
+        assert p.returncode != 0 and 'unknown provider' in p.stdout, p.stdout
+        p = subprocess.run([str(POKI), 'auth', 'set', 'openai'], env=env,
+                           input='bad key with spaces\n', stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        assert p.returncode != 0, p.stdout
+
+        # Loose permissions are rejected on load.
+        cred_file.chmod(0o644)
+        p = run([str(POKI), 'auth', 'list'], env, check=False)
+        assert p.returncode != 0 and '0600' in p.stdout, p.stdout
 
 
 def main():
@@ -143,7 +281,10 @@ def main():
         run([str(POKI), 'status'], env) # ensure still up
         stop_daemon(proc)
     test_listen()
+    test_listen_with_stt()
+    test_invalid_stt_engine_config()
     test_invalid_audio_config()
+    test_auth_cli()
     print('ok')
 
 if __name__ == '__main__':

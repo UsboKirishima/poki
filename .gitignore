@@ -5,6 +5,7 @@
 *.so
 *.dylib
 /build/
+/build-alsa/
 /poki_fuzz_*
 *.gcda
 *.gcno

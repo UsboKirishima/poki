@@ -55,6 +55,13 @@ struct pokiCapture {
     int16_t frame_buf[POKI_VAD_FRAME_SAMPLES]; /* Partial canonical frame. */
     size_t frame_len;                          /* Samples currently in frame_buf. */
 
+    /* Optional utterance log for speech-to-text (main thread only). The
+     * buffer is allocated at create time so Drain never allocates. */
+    int16_t *utterance;      /* Canonical samples, or NULL when disabled. */
+    size_t utterance_cap;    /* Capacity in samples. */
+    size_t utterance_len;    /* Samples written in the current session. */
+    int utterance_truncated; /* 1 once a complete frame did not fit. */
+
     /* Event/stat state and cross-thread atomics. */
     atomic_uint_fast64_t dropped_bytes; /* Audio thread adds dropped bytes. */
     atomic_int eos;                     /* Set once when backend signals EOS. */
@@ -125,6 +132,8 @@ static void captureRefreshStats(pokiCapture *cap) {
     cap->stats.speech_active = pokiVadIsSpeech(&cap->vad);
     if (cap->vad.speech_starts > 0) cap->stats.speech_detected = 1;
     cap->stats.eos = cap->eos_reported;
+    cap->stats.utterance_samples = cap->utterance_len;
+    cap->stats.utterance_truncated = cap->utterance_truncated;
 }
 
 /* Reset all main-thread state for a new capture session and discard any stale
@@ -139,6 +148,8 @@ static void captureReset(pokiCapture *cap) {
     pokiVadReset(&cap->vad);
     cap->frame_len = 0;
     memset(cap->frame_buf, 0, sizeof(cap->frame_buf));
+    cap->utterance_len = 0;
+    cap->utterance_truncated = 0;
     memset(&cap->stats, 0, sizeof(cap->stats));
     atomic_store_explicit(&cap->dropped_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&cap->eos, 0, memory_order_relaxed);
@@ -152,6 +163,7 @@ void pokiCaptureConfigInit(pokiCaptureConfig *cfg) {
     cfg->requested_format = NULL;
     cfg->vad = NULL;
     cfg->ring_cap_bytes = 0;
+    cfg->utterance_max_samples = 0;
 }
 
 int pokiCaptureCreate(const pokiCaptureConfig *cfg, pokiCapture **out) {
@@ -173,6 +185,7 @@ int pokiCaptureCreate(const pokiCaptureConfig *cfg, pokiCapture **out) {
     }
     ring_cap = c->ring_cap_bytes == 0 ? POKI_CAPTURE_DEFAULT_RING_BYTES : c->ring_cap_bytes;
     if (ring_cap > POKI_CAPTURE_MAX_RING_BYTES) return POKI_EINVAL;
+    if (c->utterance_max_samples > POKI_CAPTURE_MAX_UTTERANCE_SAMPLES) return POKI_EINVAL;
 
     cap = pokiCalloc(1, sizeof(*cap));
     if (cap == NULL) return POKI_ENOMEM;
@@ -240,6 +253,22 @@ int pokiCaptureCreate(const pokiCaptureConfig *cfg, pokiCapture **out) {
         goto fail;
     }
 
+    /* Optional utterance buffer: sized once, never grown in Drain. */
+    if (c->utterance_max_samples > 0) {
+        size_t utter_bytes = 0;
+        rc = pokiMulSize(c->utterance_max_samples, sizeof(int16_t), &utter_bytes);
+        if (rc != POKI_OK) {
+            rc = POKI_EINVAL;
+            goto fail;
+        }
+        cap->utterance = (int16_t *)pokiMalloc(utter_bytes);
+        if (cap->utterance == NULL) {
+            rc = POKI_ENOMEM;
+            goto fail;
+        }
+        cap->utterance_cap = c->utterance_max_samples;
+    }
+
     atomic_init(&cap->dropped_bytes, 0);
     atomic_init(&cap->eos, 0);
     captureReset(cap);
@@ -251,6 +280,7 @@ fail:
     if (cap->event_fd >= 0) close(cap->event_fd);
     pokiRingFree(cap->ring);
     pokiAudioClose(cap->backend);
+    pokiFree(cap->utterance);
     pokiFree(cap->conv_buf);
     pokiFree(cap->raw_buf);
     pokiFree(cap);
@@ -266,6 +296,7 @@ void pokiCaptureFree(pokiCapture *cap) {
     if (cap->event_fd >= 0) close(cap->event_fd);
     pokiRingFree(cap->ring);
     pokiAudioClose(cap->backend);
+    pokiFree(cap->utterance);
     pokiFree(cap->conv_buf);
     pokiFree(cap->raw_buf);
     pokiFree(cap);
@@ -337,6 +368,15 @@ int pokiCaptureDrain(pokiCapture *cap, unsigned *events_out) {
                 rc = pokiVadProcessFrame(&cap->vad, cap->frame_buf, POKI_VAD_FRAME_SAMPLES, &ev);
                 cap->frame_len = 0;
                 if (rc != POKI_OK) return rc;
+                if (cap->utterance != NULL) {
+                    if (cap->utterance_len + POKI_VAD_FRAME_SAMPLES <= cap->utterance_cap) {
+                        memcpy(cap->utterance + cap->utterance_len, cap->frame_buf,
+                               POKI_VAD_FRAME_SAMPLES * sizeof(int16_t));
+                        cap->utterance_len += POKI_VAD_FRAME_SAMPLES;
+                    } else {
+                        cap->utterance_truncated = 1;
+                    }
+                }
                 if (ev == POKI_VAD_EVENT_SPEECH_START) events |= POKI_CAPTURE_EVENT_SPEECH_START;
                 else if (ev == POKI_VAD_EVENT_SPEECH_END) events |= POKI_CAPTURE_EVENT_SPEECH_END;
             }
@@ -353,6 +393,16 @@ int pokiCaptureDrain(pokiCapture *cap, unsigned *events_out) {
     captureRefreshStats(cap);
     *events_out = events;
     return POKI_OK;
+}
+
+const int16_t *pokiCaptureUtterance(const pokiCapture *cap, size_t *samples_out,
+                                    int *truncated_out) {
+    if (samples_out != NULL) *samples_out = 0;
+    if (truncated_out != NULL) *truncated_out = 0;
+    if (cap == NULL || cap->utterance == NULL) return NULL;
+    if (samples_out != NULL) *samples_out = cap->utterance_len;
+    if (truncated_out != NULL) *truncated_out = cap->utterance_truncated;
+    return cap->utterance_len > 0 ? cap->utterance : NULL;
 }
 
 void pokiCaptureGetStats(const pokiCapture *cap, pokiCaptureStats *out) {

@@ -41,6 +41,10 @@
  * capture input even if the main loop is briefly delayed. */
 #define POKI_CAPTURE_DEFAULT_RING_BYTES (256u * 1024u)
 
+/* Upper bound on collected utterance audio: 60 s at the canonical rate.
+ * Collection is opt-in through pokiCaptureConfig.utterance_max_samples. */
+#define POKI_CAPTURE_MAX_UTTERANCE_SAMPLES (60u * 16000u)
+
 /* Event bits returned by pokiCaptureDrain(). */
 #define POKI_CAPTURE_EVENT_SPEECH_START 0x01u /* VAD entered speech. */
 #define POKI_CAPTURE_EVENT_SPEECH_END 0x02u   /* VAD left speech. */
@@ -56,20 +60,23 @@ typedef struct pokiCaptureConfig {
     const pokiAudioFormat *requested_format; /* NULL means canonical. */
     const pokiVadConfig *vad;                /* NULL means VAD defaults. */
     size_t ring_cap_bytes;                   /* 0 means default (256 KiB). */
+    size_t utterance_max_samples;            /* 0 disables utterance capture. */
 } pokiCaptureConfig;
 
 /* Counters and current detector state, refreshed by pokiCaptureDrain(). */
 typedef struct pokiCaptureStats {
-    uint64_t raw_bytes;     /* Raw backend bytes popped from ring. */
-    uint64_t dropped_bytes; /* Chunks dropped because the ring was full. */
-    uint64_t ring_overruns; /* Defensive: bytes lost inside the ring itself. */
-    uint64_t frames;        /* Canonical 20 ms VAD frames processed. */
-    uint64_t speech_frames; /* Frames classified as speech candidates. */
-    uint64_t speech_starts; /* SPEECH_START events emitted. */
-    uint64_t speech_ends;   /* SPEECH_END events emitted. */
-    int speech_active;      /* 1 while VAD state is speech. */
-    int speech_detected;    /* 1 once any speech has started. */
-    int eos;                /* 1 once the EOS event was emitted. */
+    uint64_t raw_bytes;         /* Raw backend bytes popped from ring. */
+    uint64_t dropped_bytes;     /* Chunks dropped because the ring was full. */
+    uint64_t ring_overruns;     /* Defensive: bytes lost inside the ring itself. */
+    uint64_t frames;            /* Canonical 20 ms VAD frames processed. */
+    uint64_t speech_frames;     /* Frames classified as speech candidates. */
+    uint64_t speech_starts;     /* SPEECH_START events emitted. */
+    uint64_t speech_ends;       /* SPEECH_END events emitted. */
+    uint64_t utterance_samples; /* Canonical samples kept for STT. */
+    int speech_active;          /* 1 while VAD state is speech. */
+    int speech_detected;        /* 1 once any speech has started. */
+    int eos;                    /* 1 once the EOS event was emitted. */
+    int utterance_truncated;    /* 1 when the utterance buffer filled up. */
 } pokiCaptureStats;
 
 /* Fill `cfg` with defaults: auto backend, canonical format, default VAD and
@@ -113,6 +120,22 @@ POKI_API int pokiCaptureFd(const pokiCapture *cap);
  *             conversion error.
  * Threading:  main/consumer thread only. The audio thread may run. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiCaptureDrain(pokiCapture *cap, unsigned *events_out);
+
+/* Borrow the canonical PCM collected for the current session.
+ *
+ * Collection is enabled only when pokiCaptureConfig.utterance_max_samples is
+ * non-zero. Frames are appended as VAD consumes them; the buffer stops growing
+ * at the configured cap and sets the truncated flag. The pointer is valid until
+ * the next start/reset or pokiCaptureFree().
+ *
+ * Arguments:  cap is a created pipeline (NULL yields NULL); samples_out may be
+ *             NULL and receives the sample count; truncated_out may be NULL and
+ *             receives 0/1.
+ * Returns:    pointer to cap->utterance, or NULL when disabled/empty.
+ * Ownership:  borrowed; the caller must not free or modify it.
+ * Threading:  main/consumer thread only. */
+POKI_API const int16_t *pokiCaptureUtterance(const pokiCapture *cap, size_t *samples_out,
+                                             int *truncated_out);
 
 /* Copy the latest stats into *out. NULL `out` is a no-op; NULL `cap` zeroes
  * *out. Main thread only. */
