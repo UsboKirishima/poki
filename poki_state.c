@@ -7,6 +7,15 @@
 #include "poki_state.h"
 #include "poki_log.h"
 
+/* =============================================================================
+ * State names
+ * ==========================================================================*/
+
+/* Map a numeric POKI_STATE_* value to its stable uppercase label.
+ *
+ * Arguments:  state is a POKI_STATE_* value.
+ * Returns:    static string "IDLE", "MUTED", or "UNKNOWN".
+ * Ownership:  static read-only storage; must not be freed. */
 const char *pokiStateName(int state) {
     switch (state) {
         case POKI_STATE_IDLE:
@@ -18,6 +27,21 @@ const char *pokiStateName(int state) {
     }
 }
 
+/* =============================================================================
+ * Transition table
+ * ==========================================================================*/
+
+/* Apply one event to the daemon state machine and log actual transitions.
+ *
+ * Keeping every transition inside this single function guarantees that state
+ * invariants and DEBUG logging stay consistent across all callers.
+ *
+ * Arguments:  state points to current POKI_STATE_* (non-NULL).
+ *             running points to daemon running flag (non-NULL).
+ *             event is a POKI_EVENT_* value.
+ * Returns:    POKI_OK on valid transition, POKI_EINVAL on NULL args or unknown
+ *             event, or POKI_ESTATE if *state holds an unknown value.
+ * Errors:     leaves *state and *running unchanged on error. */
 int pokiStateTransition(int *state, int *running, int event) {
     int next = 0;
     if (state == NULL || running == NULL) return POKI_EINVAL;
