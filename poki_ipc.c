@@ -38,18 +38,8 @@ int pokiIpcEncode(uint8_t cmd, const void *payload, uint32_t payload_len,
     buf[1] = (unsigned char)POKI_IPC_MAGIC1;
     buf[2] = (unsigned char)POKI_IPC_VERSION;
     buf[3] = cmd;
-    buf[4] = 0;
-    buf[5] = 0;
-    buf[6] = 0;
-    buf[7] = 0;
-    /* store len in last 4 bytes of header */
+    /* Layout: [0..1]="PK", [2]=ver, [3]=cmd, [4..7]=payload_len (u32be). */
     writeU32BE(buf + 4, payload_len);
-    /* but keep flags byte at [4]? adjust: use [4]=flags,[5..7] reserved? */
-    /* Simpler layout: [0]=P [1]=K [2]=ver [3]=cmd [4..7]=payload_len */
-    buf[4] = (unsigned char)((payload_len >> 24) & 0xff);
-    buf[5] = (unsigned char)((payload_len >> 16) & 0xff);
-    buf[6] = (unsigned char)((payload_len >> 8) & 0xff);
-    buf[7] = (unsigned char)(payload_len & 0xff);
     if (payload_len > 0) memcpy(buf + POKI_IPC_HEADER_LEN, payload, payload_len);
     *out_len = POKI_IPC_HEADER_LEN + (size_t)payload_len;
     return POKI_OK;
@@ -114,7 +104,6 @@ int pokiIpcListen(const char *path, uid_t uid, int *out_fd) {
     struct sockaddr_un addr;
     char dir[512];
     char *slash = NULL;
-    (void)uid;
     if (path == NULL || out_fd == NULL) return POKI_EINVAL;
     *out_fd = -1;
     snprintf(dir, sizeof(dir), "%s", path);

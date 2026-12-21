@@ -51,7 +51,7 @@ POKI_API const char *pokiLogLevelName(int level);
 POKI_API POKI_PRINTF(3, 4) void pokiLogf(int level, const char *component, const char *fmt, ...);
 
 /* va_list variant of pokiLogf. */
-POKI_API void pokiLogv(int level, const char *component, const char *fmt, va_list ap);
+POKI_API POKI_PRINTF(3, 0) void pokiLogv(int level, const char *component, const char *fmt, va_list ap);
 
 /* Convenience macros keep call sites short and allow compile-time format checks. */
 #define pokiLogError(component, ...) pokiLogf(POKI_LOG_ERROR, (component), __VA_ARGS__)

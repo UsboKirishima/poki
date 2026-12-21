@@ -67,14 +67,6 @@ static pokiEvFd *allocFd(pokiEvLoop *loop) {
     return NULL;
 }
 
-static pokiEvTimer *findTimerByFd(pokiEvLoop *loop, int fd) {
-    int i = 0;
-    for (i = 0; i < POKI_EV_MAX_TIMERS; i++) {
-        if (loop->timers[i].used && loop->timers[i].fd == fd) return &loop->timers[i];
-    }
-    return NULL;
-}
-
 static void wakeHandler(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     uint64_t v = 0;
     ssize_t n = 0;
@@ -243,7 +235,9 @@ int pokiEvLoopWake(pokiEvLoop *loop) {
 void pokiEvLoopStop(pokiEvLoop *loop) {
     if (loop == NULL) return;
     loop->stop = 1;
-    (void)pokiEvLoopWake(loop);
+    if (pokiEvLoopWake(loop) != POKI_OK) {
+        /* stop flag is already set; wake failure only matters if blocked in epoll_wait. */
+    }
 }
 
 int pokiEvLoopRun(pokiEvLoop *loop) {

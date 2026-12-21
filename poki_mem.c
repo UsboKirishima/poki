@@ -153,11 +153,10 @@ void pokiZeroSecure(void *ptr, size_t len) {
 #if defined(__STDC_LIB_EXT1__)
     /* bounds-checking interface when available. */
     memset_s(ptr, len, 0, len);
-#elif defined(__GLIBC__) && defined(__GLIBC_PREREQ)
-#if __GLIBC_PREREQ(2, 25)
+#elif defined(__GLIBC__) && defined(__GLIBC_MINOR__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))
     explicit_bzero(ptr, len);
     return;
-#endif
 #endif
     /* Portable fallback: volatile stores defeat dead-store elimination. */
     while (len--) {

@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
     {
         int rc = sendSimple(socket_path, ipc_cmd, &resp);
         if (rc != POKI_OK) {
-            char msg[256];
+            char msg[sizeof(socket_path) + 64];
             snprintf(msg, sizeof(msg), "daemon not reachable at %s (start with: ./build/pokid)", socket_path);
             printMsg(&ui, json, "error", msg);
             return 1;

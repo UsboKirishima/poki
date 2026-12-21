@@ -36,10 +36,9 @@ static int test_push_pop_basic(void) {
 
 static int test_wrap_around(void) {
     pokiRing *r = pokiRingCreate(8);
-    char in1[6] = "123456";
-    char in2[4] = "abcd";
+    const char *in1 = "123456";
+    const char *in2 = "abcd";
     char out[8];
-    size_t n = 0;
     ASSERT_NOT_NULL(r);
     ASSERT_EQ((long long)pokiRingPush(r, in1, 6), 6);
     memset(out, 0, sizeof(out));

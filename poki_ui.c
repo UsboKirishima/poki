@@ -13,11 +13,6 @@
 #include <string.h>
 #include <unistd.h>
 
-static int envHas(const char *name) {
-    const char *v = getenv(name);
-    return v != NULL && v[0] != '\0';
-}
-
 static int detectColorMode(void) {
     const char *term = getenv("TERM");
     const char *colorterm = getenv("COLORTERM");

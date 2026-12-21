@@ -7,10 +7,10 @@
  * Frame layout (network byte order for integers):
  *
  *   +--------+--------+--------+--------+----------------------+
- *   | magic  | ver    | cmd    | flags  | payload_len (u32be)  |
+ *   | magic ("PK")    | ver    | cmd    | payload_len (u32be)  |
  *   +--------+--------+--------+--------+----------------------+
- *   | payload bytes ... (payload_len)                           |
- *   +-----------------------------------------------------------+
+ *   | payload bytes ... (payload_len)                          |
+ *   +----------------------------------------------------------+
  *
  * magic is "PK" (2 bytes). ver is 1. cmd is one of POKI_IPC_CMD_*.
  * payload_len is limited to POKI_IPC_MAX_PAYLOAD.
@@ -58,7 +58,7 @@ POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcEncode(uint8_t cmd, const void *payl
 POKI_API POKI_WARN_UNUSED_RESULT int pokiIpcDecode(const unsigned char *buf, size_t len,
                                                     pokiIpcFrame *out);
 
-/* Return default socket path in runtime dir (static buffer). */
+/* Write default socket path into caller-provided buf and return buf (or NULL). */
 POKI_API const char *pokiIpcDefaultSocketPath(char *buf, size_t buf_size);
 
 /* Ensure runtime dir exists with mode 0700 and owned by uid. */
