@@ -9,18 +9,21 @@ BUILD_DIR := build
 MODE ?= release
 # Each mode gets its own object and binary directory. This keeps sanitizer
 # builds from silently reusing non-sanitized objects, which would make a
-# "clean" ASan/UBSan/TSan run meaningless.
-OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)
+# "clean" ASan/UBSan/TSan run meaningless. Optional dependency variants also
+# use a distinct directory so toggling WITH_ALSA never reuses stale objects
+# or archives.
+WITH_ALSA ?= 0
+BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)
+OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)$(BUILD_VARIANT)
 ifeq ($(MODE),release)
-BIN_DIR := $(BUILD_DIR)
+BIN_DIR := $(BUILD_DIR)$(BUILD_VARIANT)
 else
-BIN_DIR := $(BUILD_DIR)/$(MODE)
+BIN_DIR := $(BUILD_DIR)/$(MODE)$(BUILD_VARIANT)
 endif
 
 WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wformat=2 \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wundef -Wcast-align \
 	-Wnull-dereference -Wdouble-promotion -Wwrite-strings
-WITH_ALSA ?= 0
 # ALSA is an optional platform backend. Core builds with no external
 # libraries; WITH_ALSA=1 links libasound and registers the "alsa" backend.
 ALSA_CFLAGS :=
@@ -60,7 +63,7 @@ endif
 
 LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_config.c \
 	poki_evloop.c poki_ui.c poki_ipc.c poki_state.c poki_audio.c poki_audio_fake.c \
-	poki_pcm.c poki_vad.c
+	poki_pcm.c poki_vad.c poki_capture.c
 ifeq ($(WITH_ALSA),1)
 LIB_SRCS += poki_audio_alsa.c
 endif
@@ -72,7 +75,7 @@ DAEMON := $(BIN_DIR)/pokid
 CLI := $(BIN_DIR)/poki
 TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c poki_test_ring.c \
 	poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
-	poki_test_pcm.c poki_test_vad.c poki_test_audio.c
+	poki_test_pcm.c poki_test_vad.c poki_test_audio.c poki_test_capture.c
 TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
 LDLIBS := -lm -lpthread $(ALSA_LIBS)
 
@@ -127,7 +130,7 @@ _tsan: dirs $(LIB) $(TEST_BINS)
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) poki_audio_alsa.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_test.h'; \
+	@files='$(LIB_SRCS) poki_audio_alsa.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; \
 	  clang-format --dry-run --Werror $$files
 lint:
 	@echo "== lint =="
