@@ -37,7 +37,10 @@ enum pokiIpcCmd {
     POKI_IPC_CMD_STATUS = 2,
     POKI_IPC_CMD_MUTE = 3,
     POKI_IPC_CMD_UNMUTE = 4,
-    POKI_IPC_CMD_SHUTDOWN = 5
+    POKI_IPC_CMD_SHUTDOWN = 5,
+    POKI_IPC_CMD_LISTEN_START = 6, /* Start a push-to-talk capture session. */
+    POKI_IPC_CMD_LISTEN_STOP = 7,  /* Cancel the active capture session. */
+    POKI_IPC_CMD_LISTEN_STATUS = 8 /* Snapshot listen state, stats, result. */
 };
 
 typedef struct pokiIpcFrame {

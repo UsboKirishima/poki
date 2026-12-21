@@ -21,6 +21,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `poki_vad`: deterministic energy-based voice activity detector with adaptive noise floor, calibration, minimum speech duration, and hangover.
   - Audio backends: `pokiAudioOpen`/`Start`/`Stop`/`Close` abstraction, always-available deterministic `fake` file backend, and optional ALSA capture backend enabled with `WITH_ALSA=1`.
   - `poki_capture`: lock-free backend callback -> SPSC ring -> streaming PCM converter -> VAD pipeline with non-blocking eventfd wakeup, frame-aligned overflow dropping, stats, and EOS handling.
+  - Daemon/CLI push-to-talk: `LISTEN_START`/`LISTEN_STOP`/`LISTEN_STATUS` IPC, `poki listen` command, and `audio.*`, `vad.*`, `listen.timeout_ms` config keys documented in `poki.conf.example` and checked by `make docs-check`. Sessions end on speech end, backend EOS, timeout, mute, or shutdown; capture is opened lazily and released when idle.
+  - `tests/test_flow_ipc.py` now exercises push-to-talk capture with a deterministic fake PCM fixture, restart, silence-only EOS, JSON output, muted rejection, and invalid-config rejection.
 
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.

@@ -177,11 +177,14 @@ int pokiIpcConnect(const char *path, int *out_fd) {
     return POKI_OK;
 }
 
+/* Write a full buffer to a connected socket. send(MSG_NOSIGNAL) prevents a
+ * vanished peer (for example a cancelled poki listen client) from killing the
+ * daemon with SIGPIPE. */
 static int writeFull(int fd, const void *buf, size_t len) {
     const unsigned char *p = (const unsigned char *)buf;
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return POKI_EIO;

@@ -20,3 +20,64 @@ provider openai model gpt-4o-mini
 
 # provider.<name>.api_key - secret; config file must be mode 0600 when secrets present
 # provider openai api_key REPLACE_ME
+
+# -----------------------------------------------------------------------------
+# Audio capture (Phase 2)
+# -----------------------------------------------------------------------------
+# audio.backend selects the capture backend: auto, fake, or alsa (alsa requires
+# building with: make WITH_ALSA=1). "auto" prefers alsa when compiled in and
+# otherwise falls back to fake.
+audio.backend auto
+
+# audio.device is the ALSA device name ("default" when unset) or, for the
+# fake backend, the path to a raw PCM fixture interpreted in the format below.
+# Leave it unset for the backend default, or uncomment one example:
+# audio.device default
+# audio.device /path/to/fixture.pcm
+
+# audio.sample_rate is the requested capture rate in Hz (8000..192000).
+audio.sample_rate 16000
+
+# audio.channels is the requested channel count (1..32; mono is canonical).
+audio.channels 1
+
+# audio.format is the requested sample encoding: s16le, s32le, or f32le.
+# Non-canonical input is converted to 16 kHz mono S16LE before VAD.
+audio.format s16le
+
+# audio.ring_bytes is the SPSC ring capacity between the audio thread and the
+# event loop, in bytes (1024..16777216). Default is 262144 (256 KiB).
+audio.ring_bytes 262144
+
+# -----------------------------------------------------------------------------
+# Voice activity detection (Phase 2)
+# -----------------------------------------------------------------------------
+# vad.threshold_db is how many dB above the adaptive noise floor a frame must
+# be to count as speech (0..60).
+vad.threshold_db 8
+
+# vad.min_db is the absolute silence gate in dBFS (-120..0). Frames below it
+# are never speech and the noise floor cannot fall below it.
+vad.min_db -50
+
+# vad.hangover_ms is how long silence is tolerated while in speech before
+# emitting speech end (0..60000; default 300 ms = 15 frames of 20 ms).
+vad.hangover_ms 300
+
+# vad.min_speech_ms is the minimum consecutive speech needed to start an
+# utterance (20..60000; default 40 ms = 2 frames).
+vad.min_speech_ms 40
+
+# vad.calibration_ms is the initial audio averaged into the noise floor
+# without emitting speech events (0..60000; default 100 ms).
+vad.calibration_ms 100
+
+# vad.adapt_noise enables slow noise-floor adaptation while running.
+vad.adapt_noise yes
+
+# -----------------------------------------------------------------------------
+# Listening
+# -----------------------------------------------------------------------------
+# listen.timeout_ms bounds one push-to-talk listen session in milliseconds
+# (100..60000). When it expires the session ends with result=timeout.
+listen.timeout_ms 10000

@@ -2,8 +2,9 @@
  *
  * SPDX-License-Identifier: <LICENSE>
  *
- * Minimal CLI for Phase 1. Uses poki_ui for output and poki_ipc to talk to
- * pokid over the local Unix socket.
+ * CLI for pokid. Uses poki_ui for output and poki_ipc to talk to pokid over
+ * the local Unix socket. Phase 2 adds `poki listen`, a push-to-talk command
+ * that starts a daemon capture session and waits for its final status.
  */
 
 #include "poki_common.h"
@@ -11,12 +12,23 @@
 #include "poki_ui.h"
 #include "poki_vstr.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+/* Set by the SIGINT/SIGTERM handler while `poki listen` waits for a result.
+ * The main loop polls the daemon and cancels the session when this flips. */
+static volatile sig_atomic_t g_interrupt = 0;
+
+static void onInterrupt(int sig) {
+    (void)sig;
+    g_interrupt = 1;
+}
 
 static void usage(const char *prog) {
     printf("Usage: %s [--json] <command>\n", prog);
@@ -26,6 +38,7 @@ static void usage(const char *prog) {
     printf("  status      Show daemon status\n");
     printf("  mute        Mute listening\n");
     printf("  unmute      Unmute listening\n");
+    printf("  listen      Push-to-talk: capture until speech end, EOS, or timeout\n");
     printf("  doctor      Diagnose local setup (minimal)\n");
     printf("\n");
     printf("Options:\n");
@@ -57,6 +70,79 @@ static void printMsg(pokiUi *ui, int json, const char *kind, const char *text) {
 
 static const char *yesno(int v) {
     return v ? "yes" : "no";
+}
+
+/* Run one push-to-talk listen session: ask the daemon to start capture, poll
+ * LISTEN_STATUS until the session ends, and print the final status line (which
+ * carries result= and counters). Polling keeps the daemon single-threaded and
+ * non-blocking; a local 20 ms interval is far below human timescales. */
+static int cmdListen(const char *socket_path, int json) {
+    enum { POLL_MS = 20, MAX_POLLS = 120000 / POLL_MS };
+    pokiUi ui;
+    pokiIpcFrame resp;
+    int rc = POKI_OK;
+    int polls = 0;
+    struct sigaction sa;
+    int failed = 0;
+    pokiUiInit(&ui);
+    g_interrupt = 0;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onInterrupt;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* No SA_RESTART so nanosleep wakes on Ctrl-C. */
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+
+    rc = sendSimple(socket_path, POKI_IPC_CMD_LISTEN_START, &resp);
+    if (rc != POKI_OK) {
+        char msg[sizeof(socket_path) + 64];
+        snprintf(msg, sizeof(msg), "daemon not reachable at %s (start with: ./build/pokid)",
+                 socket_path);
+        printMsg(&ui, json, "error", msg);
+        return 1;
+    }
+    if (resp.payload[0] == '\0' || strncmp(resp.payload, "error=", 6) == 0) {
+        printMsg(&ui, json, "error", resp.payload[0] ? resp.payload : "listen start failed");
+        return 1;
+    }
+    if (!json) printMsg(&ui, 0, "info", "listening");
+
+    for (;;) {
+        struct timespec ts;
+        if (g_interrupt) {
+            pokiIpcFrame ignored;
+            rc = sendSimple(socket_path, POKI_IPC_CMD_LISTEN_STOP, &ignored);
+            (void)rc;
+            printMsg(&ui, json, "warn", "listen interrupted");
+            return 130;
+        }
+        rc = sendSimple(socket_path, POKI_IPC_CMD_LISTEN_STATUS, &resp);
+        if (rc != POKI_OK) {
+            printMsg(&ui, json, "error", "lost connection to daemon while listening");
+            return 1;
+        }
+        if (strstr(resp.payload, "listening=no") != NULL) {
+            failed = strstr(resp.payload, "result=error") != NULL;
+            if (json) {
+                printf("{\"ok\":%s,\"cmd\":\"listen\",\"response\":\"%s\"}\n",
+                       failed ? "false" : "true", resp.payload);
+            } else {
+                printMsg(&ui, 0, failed ? "error" : "ok", resp.payload);
+            }
+            return failed ? 1 : 0;
+        }
+        if (++polls > MAX_POLLS) {
+            pokiIpcFrame ignored;
+            rc = sendSimple(socket_path, POKI_IPC_CMD_LISTEN_STOP, &ignored);
+            (void)rc;
+            printMsg(&ui, json, "error", "listen timed out waiting for daemon");
+            return 1;
+        }
+        ts.tv_sec = 0;
+        ts.tv_nsec = POLL_MS * 1000000L;
+        (void)nanosleep(&ts, NULL);
+    }
 }
 
 static int cmdDoctor(const char *socket_path, int json) {
@@ -174,6 +260,7 @@ int main(int argc, char **argv) {
     else if (strcmp(cmd, "status") == 0) ipc_cmd = POKI_IPC_CMD_STATUS;
     else if (strcmp(cmd, "mute") == 0) ipc_cmd = POKI_IPC_CMD_MUTE;
     else if (strcmp(cmd, "unmute") == 0) ipc_cmd = POKI_IPC_CMD_UNMUTE;
+    else if (strcmp(cmd, "listen") == 0) return cmdListen(socket_path, json);
     else if (strcmp(cmd, "doctor") == 0) return cmdDoctor(socket_path, json);
     else {
         printMsg(&ui, json, "error", "unknown command (try --help)");
