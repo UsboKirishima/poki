@@ -25,6 +25,7 @@
 
 #include "poki_common.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 
 /* =============================================================================
@@ -60,6 +61,7 @@ typedef struct pokiLlmRequest {
     const char *prompt;        /* Untrusted user transcript; escaped as JSON data. */
     int max_tokens;            /* 16..4096 output tokens. */
     int timeout_ms;            /* 1000..60000 total request timeout. */
+    const _Atomic int *cancel; /* Optional flag; non-zero aborts the transfer. */
 } pokiLlmRequest;
 
 /* =============================================================================

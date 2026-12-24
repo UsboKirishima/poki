@@ -659,6 +659,18 @@ int pokiLlmAvailable(void) {
     return 1;
 }
 
+/* Progress callback: abort the transfer when the owner sets *cancel. */
+static int onCurlProgress(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal,
+                          curl_off_t ulnow) {
+    const _Atomic int *cancel = (const _Atomic int *)clientp;
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    if (cancel == NULL) return 0;
+    return atomic_load_explicit(cancel, memory_order_relaxed) != 0 ? 1 : 0;
+}
+
 /* Write callback: append response bytes up to cap - 1 or abort transfer. */
 static size_t onCurlWrite(char *ptr, size_t size, size_t nmemb, void *userdata) {
     struct curlBuffer {
@@ -843,6 +855,14 @@ int pokiLlmComplete(const pokiLlmRequest *req, char *reply, size_t reply_size) {
         rc = POKI_EIO;
         goto cleanup;
     }
+    if (req->cancel != NULL) {
+        if (curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, onCurlProgress) != CURLE_OK ||
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)req->cancel) != CURLE_OK) {
+            rc = POKI_EIO;
+            goto cleanup;
+        }
+    }
 #if LIBCURL_VERSION_NUM >= 0x075500
     if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https") != CURLE_OK) {
         rc = POKI_EIO;
@@ -858,6 +878,10 @@ int pokiLlmComplete(const pokiLlmRequest *req, char *reply, size_t reply_size) {
 
     crc = curl_easy_perform(curl);
     if (crc != CURLE_OK) {
+        if (crc == CURLE_ABORTED_BY_CALLBACK) {
+            rc = POKI_ETIMEOUT;
+            goto cleanup;
+        }
         pokiLogWarn("llm", "request to provider '%s' failed: %s", provider->id,
                     curl_easy_strerror(crc));
         rc = (crc == CURLE_OPERATION_TIMEDOUT) ? POKI_ETIMEOUT : POKI_EIO;
