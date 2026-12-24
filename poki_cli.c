@@ -48,6 +48,7 @@ static void usage(const char *prog) {
     printf("Commands:\n");
     printf("  ping        Check whether pokid is reachable\n");
     printf("  status      Show daemon status\n");
+    printf("  ui          Show the daemon->GUI display state (seq/mode/text)\n");
     printf("  mute        Mute listening\n");
     printf("  unmute      Unmute listening\n");
     printf("  listen      Push-to-talk: capture until speech end, EOS, or timeout\n");
@@ -208,6 +209,33 @@ static int cmdListen(const char *socket_path, int json) {
 /* =============================================================================
  * Commands
  * ==========================================================================*/
+
+/* Fetch and print the daemon's current UI display state (`poki ui`).
+ *
+ * Plain output is the raw single-line protocol payload so scripts can read
+ * seq/mode/text directly; JSON wraps the same payload in an escaped string.
+ * Arguments:  socket_path is the daemon Unix socket; json selects JSON output.
+ * Returns:    0 on success, 1 when the daemon is unreachable. */
+static int cmdUi(const char *socket_path, int json) {
+    pokiUi ui;
+    pokiIpcFrame resp;
+    int rc = POKI_OK;
+
+    pokiUiInit(&ui);
+    rc = sendSimple(socket_path, POKI_IPC_CMD_UI_STATE, &resp);
+    if (rc != POKI_OK) {
+        printMsg(&ui, json, "error", "daemon not reachable (start with: pokid)");
+        return 1;
+    }
+    if (json) {
+        printf("{\"ok\":true,\"cmd\":\"ui\",\"response\":");
+        printJsonString(stdout, resp.payload);
+        printf("}\n");
+    } else {
+        printf("%s\n", resp.payload);
+    }
+    return 0;
+}
 
 /* Run minimal local environment checks and print a report table or JSON.
  *
@@ -725,6 +753,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (strcmp(cmd, "ui") == 0) return cmdUi(socket_path, json);
     if (strcmp(cmd, "ping") == 0) ipc_cmd = POKI_IPC_CMD_PING;
     else if (strcmp(cmd, "status") == 0) ipc_cmd = POKI_IPC_CMD_STATUS;
     else if (strcmp(cmd, "mute") == 0) ipc_cmd = POKI_IPC_CMD_MUTE;
@@ -746,7 +775,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (json) {
-            printf("{\"ok\":true,\"cmd\":\"%s\",\"response\":\"%s\"}\n", cmd, resp.payload);
+            printf("{\"ok\":true,\"cmd\":\"%s\",\"response\":", cmd);
+            printJsonString(stdout, resp.payload);
+            printf("}\n");
         } else {
             printMsg(&ui, json, "ok", resp.payload[0] ? resp.payload : "ok");
         }
