@@ -5,7 +5,8 @@
  * Engines implement pokiSttEngineOps and expose one const ops object.
  * poki_stt.c owns the registry table and the public wrapper calls; capture
  * and daemon code never include this header. Adding an engine touches only
- * its own source file and one line in the registry table.
+ * its own source file and one line in the registry table. The optional
+ * "whisper" engine is compiled only when WITH_WHISPER=1.
  */
 #ifndef POKI_STT_INTERNAL_H
 #define POKI_STT_INTERNAL_H
@@ -33,5 +34,10 @@ struct pokiStt {
 
 /* Built-in engine vtable (poki_stt_native.c). */
 extern const pokiSttEngineOps pokiSttNativeOps;
+
+#ifdef POKI_WITH_WHISPER
+/* Optional whisper.cpp engine vtable (poki_stt_whisper.c). */
+extern const pokiSttEngineOps pokiSttWhisperOps;
+#endif
 
 #endif /* POKI_STT_INTERNAL_H */

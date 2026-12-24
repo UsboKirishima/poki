@@ -100,8 +100,9 @@ struct pokiDaemon {
     int listen_timeout_ms;                    /* Session timeout. */
 
     /* Speech-to-text configuration (model loading is lazy). */
-    char stt_engine[POKI_CFG_STT_ENGINE_MAX]; /* "native" by default. */
+    char stt_engine[POKI_CFG_STT_ENGINE_MAX]; /* "auto", "native", or "whisper". */
     char stt_model[POKI_CFG_STT_MODEL_MAX];   /* Empty disables STT. */
+    char stt_language[POKI_STT_LANGUAGE_MAX]; /* "auto" or two-letter code. */
     int stt_min_confidence;                   /* 0..100 inclusive. */
     pokiStt *stt;                             /* Lazy engine, NULL until used. */
 
@@ -286,7 +287,7 @@ static int loadListenConfig(struct pokiDaemon *d) {
                           POKI_CFG_TIMEOUT_MIN_MS, POKI_CFG_TIMEOUT_MAX_MS, &d->listen_timeout_ms);
     if (rc != POKI_OK) return rc;
 
-    rc = cfgGetStringDefault(&d->cfg, "stt.engine", "native", d->stt_engine, sizeof(d->stt_engine));
+    rc = cfgGetStringDefault(&d->cfg, "stt.engine", "auto", d->stt_engine, sizeof(d->stt_engine));
     if (rc != POKI_OK) return rc;
     if (!pokiSttEngineAvailable(d->stt_engine)) {
         fprintf(stderr,
@@ -296,6 +297,16 @@ static int loadListenConfig(struct pokiDaemon *d) {
     }
     rc = cfgGetStringDefault(&d->cfg, "stt.model", "", d->stt_model, sizeof(d->stt_model));
     if (rc != POKI_OK) return rc;
+    rc = cfgGetStringDefault(&d->cfg, "stt.language", "auto", d->stt_language,
+                             sizeof(d->stt_language));
+    if (rc != POKI_OK) return rc;
+    if (!pokiSttLanguageValid(d->stt_language)) {
+        fprintf(stderr,
+                "pokid: invalid config stt.language (expected auto or a two-letter lowercase "
+                "ISO-639-1 code, got '%s')\n",
+                d->stt_language);
+        return POKI_EINVAL;
+    }
     rc = cfgGetIntDefault(&d->cfg, "stt.min_confidence", POKI_STT_MIN_CONFIDENCE_DEFAULT, 0, 100,
                           &d->stt_min_confidence);
     if (rc != POKI_OK) return rc;
@@ -425,8 +436,10 @@ static const char *sttSessionStateName(int state) {
     }
 }
 
-/* Create the native STT engine on first use. The model is never loaded while
- * pokid sits idle, matching the lazy-model startup rule. */
+/* Create the configured STT engine on first use. The model is never loaded
+ * while pokid sits idle, matching the lazy-model startup rule. Model loading
+ * and Whisper inference can take seconds and currently run on the main loop;
+ * a dedicated worker thread is planned. */
 static int daemonEnsureStt(struct pokiDaemon *d) {
     pokiSttConfig cfg;
     int rc = POKI_OK;
@@ -434,6 +447,7 @@ static int daemonEnsureStt(struct pokiDaemon *d) {
     if (d->stt != NULL) return POKI_OK;
     pokiSttConfigInit(&cfg);
     cfg.min_confidence = d->stt_min_confidence;
+    snprintf(cfg.language, sizeof(cfg.language), "%s", d->stt_language);
     rc = pokiSttCreate(d->stt_engine, d->stt_model, &cfg, &d->stt);
     if (rc != POKI_OK) {
         pokiLogWarn("stt", "cannot load model '%s' with engine '%s': %s", d->stt_model,

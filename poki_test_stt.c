@@ -173,12 +173,37 @@ static int test_api_and_engine_registry(void) {
     cfg.min_confidence = 99;
     pokiSttConfigInit(&cfg);
     ASSERT_EQ(cfg.min_confidence, POKI_STT_MIN_CONFIDENCE_DEFAULT);
+    ASSERT_STR_EQ(cfg.language, "auto");
     pokiSttConfigInit(NULL);
+
+    ASSERT_TRUE(pokiSttLanguageValid("auto"));
+    ASSERT_TRUE(pokiSttLanguageValid("en"));
+    ASSERT_TRUE(pokiSttLanguageValid("it"));
+    ASSERT_TRUE(!pokiSttLanguageValid(NULL));
+    ASSERT_TRUE(!pokiSttLanguageValid(""));
+    ASSERT_TRUE(!pokiSttLanguageValid("a"));
+    ASSERT_TRUE(!pokiSttLanguageValid("eng"));
+    ASSERT_TRUE(!pokiSttLanguageValid("EN"));
+    ASSERT_TRUE(!pokiSttLanguageValid("e1"));
 
     ASSERT_TRUE(pokiSttEngineAvailable("native"));
     ASSERT_TRUE(pokiSttEngineAvailable("auto"));
+#ifdef POKI_WITH_WHISPER
+    ASSERT_TRUE(pokiSttEngineAvailable("whisper"));
+#else
     ASSERT_TRUE(!pokiSttEngineAvailable("whisper"));
+#endif
     ASSERT_TRUE(!pokiSttEngineAvailable(NULL));
+
+    /* Invalid language is rejected before any model file is opened. */
+    pokiSttConfigInit(&cfg);
+    memcpy(cfg.language, "it-IT", 6);
+    ASSERT_EQ(pokiSttCreate("native", "/no/such/model.bin", &cfg, &stt), POKI_EINVAL);
+    ASSERT_NULL(stt);
+    pokiSttConfigInit(&cfg);
+    cfg.language[0] = '\0';
+    ASSERT_EQ(pokiSttCreate("native", "/no/such/model.bin", &cfg, &stt), POKI_ENOTFOUND);
+    ASSERT_NULL(stt);
 
     ASSERT_EQ(pokiSttCreate("native", NULL, NULL, &stt), POKI_EINVAL);
     ASSERT_NULL(stt);
