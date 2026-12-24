@@ -83,19 +83,31 @@ vad.adapt_noise yes
 listen.timeout_ms 10000
 
 # -----------------------------------------------------------------------------
-# Speech-to-text (native offline engine)
+# Speech-to-text (offline engines)
 # -----------------------------------------------------------------------------
-# stt.engine selects the compiled STT engine: native (default). The engine is
-# built from scratch (MFCC front end + MLP) and performs no network I/O.
-stt.engine native
+# stt.engine selects the compiled STT engine: auto (default), native, or
+# whisper when pokid was built with WITH_WHISPER=1. "auto" tries whisper
+# first and falls back to the small native classifier if the model is not a
+# GGML Whisper file. Both engines run locally with no network I/O.
+stt.engine auto
 
-# stt.model is the path to a trained native model file (see docs/STT.md and
+# stt.model is the path to a local model file. For whisper use a downloaded
+# GGML model such as ggml-tiny-q5_1.bin (scripts/fetch-stt-model.sh); for
+# native use a trained commands.pokistt (see docs/STT.md and
 # tools/poki_stt_train.py). Leave empty to disable transcription; pokid then
 # behaves exactly like a capture/VAD-only daemon. The model is loaded lazily
 # on the first speech transcription and never at daemon startup.
+# stt.model /home/user/.local/share/poki/models/ggml-tiny-q5_1.bin
 # stt.model /home/user/.local/share/poki/models/commands.pokistt
 
-# stt.min_confidence is the minimum softmax confidence percent (0..100) needed
-# to emit a transcript. Below this the text is empty while the raw confidence
-# is still reported in LISTEN_STATUS.
+# stt.language is auto (default) or a two-letter lowercase ISO-639-1 code
+# such as en, it, de. Multilingual Whisper models use it; setting a fixed
+# language skips auto-detection and is faster. Single-language .en models
+# accept only auto or en. The native engine ignores it.
+stt.language auto
+
+# stt.min_confidence is the minimum confidence percent (0..100) needed to
+# emit a transcript. Below this the text is empty while the raw confidence
+# (mean token probability for whisper, softmax probability for native) is
+# still reported in LISTEN_STATUS.
 stt.min_confidence 50

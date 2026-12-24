@@ -137,8 +137,9 @@ def test_listen_with_stt():
             'vad.hangover_ms 100\n'
             'vad.adapt_noise no\n'
             'listen.timeout_ms 5000\n'
-            'stt.engine native\n'
+            'stt.engine auto\n'
             f'stt.model {model}\n'
+            'stt.language it\n'
             'stt.min_confidence 50\n'
         )
         proc, sock = start_daemon(env, ['--config', str(conf)])
@@ -172,6 +173,18 @@ def test_invalid_stt_engine_config():
         p = run([str(POKID), '--config', str(conf)], env, check=False)
         assert p.returncode != 0
         assert 'stt.engine' in p.stdout, p.stdout
+
+
+def test_invalid_stt_language_config():
+    """An invalid stt.language must fail startup with a clear message."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        conf = pathlib.Path(td) / 'bad-language.conf'
+        conf.write_text('stt.language it-IT\n')
+        p = run([str(POKID), '--config', str(conf)], env, check=False)
+        assert p.returncode != 0
+        assert 'stt.language' in p.stdout, p.stdout
 
 
 def test_invalid_audio_config():
@@ -283,6 +296,7 @@ def main():
     test_listen()
     test_listen_with_stt()
     test_invalid_stt_engine_config()
+    test_invalid_stt_language_config()
     test_invalid_audio_config()
     test_auth_cli()
     print('ok')

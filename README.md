@@ -3,8 +3,9 @@
 `poki` is an offline-first voice assistant for Linux, written in C.
 
 > **Status:** early development (audio capture, VAD, credential storage, and
-> an experimental native speech-to-text engine). Wake word, intent matching,
-> actions, and text-to-speech are **Planned** and not implemented yet.
+> experimental native and optional Whisper speech-to-text engines). Wake word,
+> intent matching, actions, and text-to-speech are **Planned** and not
+> implemented yet.
 
 ## Why poki / philosophy
 
@@ -29,8 +30,14 @@
   (`poki_stt`) with a 16 kHz MFCC front end (pre-emphasis, Hann window,
   512-point FFT, 26 mel filters, DCT-II) and a small validated MLP model
   runtime. Models are trained locally with the dependency-free
-  `tools/poki_stt_train.py`; see `docs/STT.md`. The current engine is a
-  fixed-vocabulary utterance classifier, not open-vocabulary dictation.
+  `tools/poki_stt_train.py`. The native engine is a fixed-vocabulary utterance
+  classifier, not open-vocabulary dictation.
+- **Experimental (Whisper STT):** an optional `whisper` engine built with
+  `WITH_WHISPER=1` wraps a local `whisper.cpp` GGML model (for example the
+  free multilingual `ggml-tiny-q5_1.bin`, about 30.7 MiB) for open-vocabulary
+  dictation with language selection or auto-detection. Model files are not
+  committed; `scripts/fetch-stt-model.sh` verifies a pinned SHA-256 before
+  installing one. See `docs/STT.md`.
 - **Planned:** text-to-speech.
 - **Planned:** deterministic intent matching and action dispatch.
 - **Phase 1 runtime core:** `libpoki` static library, `pokid` daemon (startup
@@ -58,14 +65,17 @@ make
 
 ### Dependencies
 
-| Distro | Build deps (planned/minimal) |
-|---|---|
-| Debian/Ubuntu | `build-essential clang make` (`libasound2-dev` optional) |
-| Fedora | `gcc clang make` (`alsa-lib-devel` optional) |
-| Arch | `base-devel clang` (`alsa-lib` optional) |
-| Alpine | `build-base clang` (`alsa-lib-dev` optional) |
+| Distro | Build deps (planned/minimal) | Optional Whisper deps |
+|---|---|---|
+| Debian/Ubuntu | `build-essential clang make` (`libasound2-dev` optional) | `cmake g++ curl ca-certificates` |
+| Fedora | `gcc clang make` (`alsa-lib-devel` optional) | `cmake gcc-c++ curl ca-certificates` |
+| Arch | `base-devel clang` (`alsa-lib` optional) | `cmake gcc curl ca-certificates` |
+| Alpine | `build-base clang` (`alsa-lib-dev` optional) | `cmake g++ curl ca-certificates` |
 
-The optional model trainer only needs Python 3 and its standard library.
+The optional model trainer and integration tests only need Python 3 and its
+standard library. Downloading the optional Whisper source or model requires
+`curl` or `wget`, and `cmake`, a C++ compiler, and `sha256sum`/`shasum`/
+`openssl` for `scripts/setup-whisper.sh`.
 
 Build:
 
@@ -81,6 +91,20 @@ libraries):
 make WITH_ALSA=1
 make WITH_ALSA=1 test
 ```
+
+Build with the optional Whisper STT engine and a small free local model
+(models are never committed; the script verifies pinned SHA-256 checksums):
+
+```sh
+./scripts/setup-whisper.sh
+./scripts/fetch-stt-model.sh tiny
+make WITH_WHISPER=1
+make WITH_WHISPER=1 test
+```
+
+`scripts/fetch-stt-model.sh` accepts `tiny`, `tiny.en`, or `base` and writes
+to `$XDG_DATA_HOME/poki/models/` by default. See `docs/STT.md` for pinned
+versions and checksums.
 
 Install (planned): `make install PREFIX=/usr`.
 
@@ -121,14 +145,25 @@ environment fallbacks.
 backend, converts incoming audio to 16 kHz mono, runs the energy VAD, and
 reports a final status line such as `result=speech`, `result=no_speech`,
 `result=timeout`, or `result=cancelled`. When `stt.model` is configured, a
-speech session is transcribed by the native engine and the status line adds
-`utterance_samples=`, `utterance_truncated=`, `stt=`, `confidence=`, and a
-trailing `text=` field (JSON mode also emits an escaped `"text"` field). The
-daemon logs only state changes and counters at the default level, never audio
-or transcript content; transcripts appear only when debug logging is enabled.
+speech session is transcribed by the configured engine (`whisper` when built
+in and the model is a GGML Whisper file, otherwise `native`) and the status
+line adds `utterance_samples=`, `utterance_truncated=`, `stt=`, `confidence=`,
+and a trailing `text=` field (JSON mode also emits an escaped `"text"`
+field). The daemon logs only state changes and counters at the default level,
+never audio or transcript content; transcripts appear only when debug logging
+is enabled.
 
-Train a model from mono 16 kHz WAV folders (one folder per label) and enable
-it in `poki.conf`:
+Use a downloaded Whisper model in `poki.conf`:
+
+```conf
+stt.engine auto
+stt.model /home/user/.local/share/poki/models/ggml-tiny-q5_1.bin
+stt.language auto
+stt.min_confidence 50
+```
+
+Train a native model from mono 16 kHz WAV folders (one folder per label) and
+enable it in `poki.conf`:
 
 ```sh
 tools/poki_stt_train.py --data data/ --out commands.pokistt
@@ -137,11 +172,12 @@ tools/poki_stt_train.py --data data/ --out commands.pokistt
 ```conf
 stt.engine native
 stt.model /path/to/commands.pokistt
+stt.language auto
 stt.min_confidence 50
 ```
 
-See `docs/STT.md` for the signal path, model format, validation rules, and
-training details.
+See `docs/STT.md` for the signal paths, model formats, validation rules,
+Whisper setup, and training details.
 
 Without a real microphone, capture can be exercised with the deterministic
 `fake` backend by pointing `audio.device` at a raw PCM fixture (see the
@@ -152,7 +188,7 @@ integration test for an example).
 `poki.conf` uses a redis.conf-style `key value` format (plus
 `provider <name> <key> <value>`). See `poki.conf.example` for the currently
 documented keys, including `audio.*`, `vad.*`, `listen.timeout_ms`, and
-`stt.engine` / `stt.model` / `stt.min_confidence` settings.
+`stt.engine` / `stt.model` / `stt.language` / `stt.min_confidence` settings.
 
 Pass a config file to the daemon with:
 
@@ -167,9 +203,9 @@ Planned. See `docs/ACTIONS.md` (planned).
 ## Architecture overview
 
 Implemented so far: capture backend -> lock-free SPSC ring -> streaming PCM
-converter -> energy VAD -> native STT (when a model is configured). Planned:
-wake word -> intent -> action -> TTS. See `docs/ARCHITECTURE.md` (planned) and
-`docs/STT.md` for the STT engine.
+converter -> energy VAD -> native or optional Whisper STT (when a model is
+configured). Planned: wake word -> intent -> action -> TTS. See
+`docs/ARCHITECTURE.md` (planned) and `docs/STT.md` for the STT engines.
 
 ## Security and privacy
 
@@ -183,7 +219,8 @@ wake word -> intent -> action -> TTS. See `docs/ARCHITECTURE.md` (planned) and
   `RLIMIT_CORE=0`.
 - STT runs locally with no network I/O; model files are opened with
   `O_NOFOLLOW`, strictly validated before use, and transcripts are never
-  written to disk or logged at the default level.
+  written to disk or logged at the default level. Downloaded Whisper source
+  archives and models are checked against pinned SHA-256 digests before use.
 
 See `SECURITY.md`.
 

@@ -11,9 +11,11 @@ MODE ?= release
 # builds from silently reusing non-sanitized objects, which would make a
 # "clean" ASan/UBSan/TSan run meaningless. Optional dependency variants also
 # use a distinct directory so toggling WITH_ALSA never reuses stale objects
-# or archives.
+# or archives. WITH_WHISPER=1 adds the optional whisper.cpp STT engine (see
+# scripts/setup-whisper.sh); the default build stays dependency-free.
 WITH_ALSA ?= 0
-BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)
+WITH_WHISPER ?= 0
+BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)$(if $(filter 1,$(WITH_WHISPER)),-whisper,)
 OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)$(BUILD_VARIANT)
 ifeq ($(MODE),release)
 BIN_DIR := $(BUILD_DIR)$(BUILD_VARIANT)
@@ -32,7 +34,20 @@ ifeq ($(WITH_ALSA),1)
 ALSA_CFLAGS := $(shell pkg-config --cflags alsa 2>/dev/null)
 ALSA_LIBS := $(shell pkg-config --libs alsa 2>/dev/null || echo -lasound)
 endif
-BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden $(ALSA_CFLAGS)
+# Whisper support is optional and links the static artifacts built by
+# scripts/setup-whisper.sh. Its headers are system headers (-isystem) so our
+# warning set stays focused on poki code.
+WHISPER_ROOT ?= $(BUILD_DIR)/whisper
+WHISPER_CFLAGS :=
+WHISPER_LIBS :=
+ifeq ($(WITH_WHISPER),1)
+WHISPER_CFLAGS := -DPOKI_WITH_WHISPER=1 -isystem $(WHISPER_ROOT)/include
+WHISPER_LIBS := -Wl,--start-group $(WHISPER_ROOT)/lib/libwhisper.a \
+	$(WHISPER_ROOT)/lib/libggml.a $(WHISPER_ROOT)/lib/libggml-cpu.a \
+	$(WHISPER_ROOT)/lib/libggml-base.a -Wl,--end-group -lstdc++ -ldl
+endif
+BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden \
+	$(ALSA_CFLAGS) $(WHISPER_CFLAGS)
 ifeq ($(WITH_ALSA),1)
 BASE_CFLAGS += -DPOKI_WITH_ALSA=1
 endif
@@ -68,6 +83,9 @@ LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_ring.c poki_con
 ifeq ($(WITH_ALSA),1)
 LIB_SRCS += poki_audio_alsa.c
 endif
+ifeq ($(WITH_WHISPER),1)
+LIB_SRCS += poki_stt_whisper.c
+endif
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
@@ -78,8 +96,11 @@ TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c
 	poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
 	poki_test_auth.c poki_test_provider.c \
 	poki_test_pcm.c poki_test_vad.c poki_test_audio.c poki_test_capture.c poki_test_stt.c
+ifeq ($(WITH_WHISPER),1)
+TEST_SRCS += poki_test_stt_whisper.c
+endif
 TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
-LDLIBS := -lm -lpthread $(ALSA_LIBS)
+LDLIBS := $(ALSA_LIBS) $(WHISPER_LIBS) -lm -lpthread
 
 .PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
@@ -132,7 +153,7 @@ _tsan: dirs $(LIB) $(TEST_BINS)
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) poki_audio_alsa.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; \
+	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; \
 	  clang-format --dry-run --Werror $$files
 lint:
 	@echo "== lint =="

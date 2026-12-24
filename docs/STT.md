@@ -1,18 +1,21 @@
-# Native speech-to-text engine
+# Speech-to-text engines
 
 `poki` ships a dependency-free speech-to-text engine implemented from scratch
 in C (`poki_stt_native.c`). It runs fully offline, performs no network I/O,
-and uses no external ML or FFT library. This document is the contract for the
-engine, the model file format, the front end, and the trainer.
+and uses no external ML or FFT library. When built with `WITH_WHISPER=1` it
+also offers an optional `whisper` engine wrapping a local `whisper.cpp` GGML
+model for open-vocabulary transcription. This document is the contract for
+both engines, the native model file format, the front ends, and the trainer.
 
-> **Scope of the current engine.** The native backend is a fixed-vocabulary
+> **Scope of the native engine.** The native backend is a fixed-vocabulary
 > utterance classifier: it maps one captured utterance (for example a command
 > or short phrase) to one label from a model's label set. It is not a
-> dictation/open-vocabulary sequence model and does not emit timestamps. The
-> engine API is vtable-based (`poki_stt_internal.h`) so other engines can be
-> added later without changing `poki listen` or the daemon.
+> dictation/open-vocabulary sequence model and does not emit timestamps. For
+> free-form dictation use the optional Whisper engine below. The engine API is
+> vtable-based (`poki_stt_internal.h`) so engines can be added without
+> changing `poki listen` or the daemon.
 
-## Signal path
+## Native signal path
 
 ```text
 16 kHz mono S16LE PCM (1..960000 samples)
@@ -38,7 +41,7 @@ MLP (linear / ReLU hidden layers, softmax output)
 best label + confidence percent
 ```
 
-### Front-end details
+### Native front-end details
 
 - Frame length: 400 samples (25 ms); hop: 160 samples (10 ms).
 - Frames are zero-padded at the end if the utterance is shorter than 25 ms.
@@ -52,7 +55,7 @@ best label + confidence percent
   26 values.
 - The FFT size and mel filterbank are fixed for model format version 1.
 
-## Model file format (version 1)
+## Native model file format (version 1)
 
 All multi-byte integers and IEEE-754 floats are little-endian. There is no
 padding and no trailing data. The maximum file size is 16 MiB.
@@ -94,18 +97,108 @@ All parsing fails closed with `POKI_EPARSE` (or `POKI_ENOMEM`/`POKI_EIO`) and
 leaves no engine handle. Model loading allocates everything up front;
 transcription performs no allocation, no I/O, and no locking.
 
+## Optional Whisper engine
+
+Build with `WITH_WHISPER=1` to compile `poki_stt_whisper.c`, the only file
+that includes `whisper.h`. It transcribes canonical 16 kHz mono S16LE PCM with
+a local GGML Whisper model using greedy decoding, no translation, no context
+carry-over, and timestamps disabled. The engine is compiled out of the default
+build, so the core remains dependency-free.
+
+### Setup
+
+`scripts/setup-whisper.sh` fetches and builds the pinned `whisper.cpp`
+`v1.9.6` source archive into `build/whisper/` (ignored by Git). It verifies
+the archive before extraction:
+
+| Item | Pinned value |
+|---|---|
+| Source archive | `https://github.com/ggerganov/whisper.cpp/archive/refs/tags/v1.9.6.tar.gz` |
+| SHA-256 | `7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445` |
+| Output | `build/whisper/include/`, `build/whisper/lib/*.a` |
+
+Then download one small free model with `scripts/fetch-stt-model.sh` and build:
+
+```sh
+./scripts/setup-whisper.sh
+./scripts/fetch-stt-model.sh tiny
+make WITH_WHISPER=1
+make WITH_WHISPER=1 test
+```
+
+Without an output path the model downloader writes under
+`$XDG_DATA_HOME/poki/models/` (fallback `~/.local/share/poki/models/`). It
+checks the pinned SHA-256 before moving a model into place and refuses any
+mismatch, including an existing file with the wrong digest. Model files are
+never committed.
+
+| Name | File | Size (bytes) | SHA-256 |
+|---|---|---|---|
+| `tiny` | `ggml-tiny-q5_1.bin` | 32152673 | `818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7` |
+| `tiny.en` | `ggml-tiny.en-q5_1.bin` | 32166155 | `c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b` |
+| `base` | `ggml-base-q5_1.bin` | 59707625 | `422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898` |
+
+Configure the engine and model in `poki.conf`:
+
+```conf
+stt.engine whisper
+stt.model /home/user/.local/share/poki/models/ggml-tiny-q5_1.bin
+stt.language auto
+stt.min_confidence 50
+```
+
+`stt.engine auto` (the default) tries `whisper` first when compiled in and
+falls back to `native` if the model is not a GGML Whisper file. An explicit
+`stt.engine whisper` rejects non-Whisper models.
+
+### Model safety and behavior
+
+- Model files are opened with `O_NOFOLLOW`, must be regular files, and are
+  bounded to 16 bytes..1 GiB. The GGML little-endian magic is checked and the
+  loader tracks exact sequential reads, truncation, trailing data, and I/O
+  errors before accepting a context. Files outside those bounds or malformed
+  models return `POKI_EPARSE` (or `POKI_EIO` on read failure).
+- `stt.language` is `auto` (default) or a two-letter lowercase ISO-639-1 code
+  such as `en`, `it`, `de`. A fixed language skips auto-detection. `auto`
+  means Whisper detects the language for multilingual models. Single-language
+  `.en` models accept only `auto` or `en`.
+- Digital silence (all-zero PCM) returns an empty transcript with confidence
+  `0` without invoking Whisper, preventing silence hallucinations.
+- Confidence is the mean probability of non-special text tokens, rounded to
+  `0..100`. Below `stt.min_confidence`, `text` is empty while the raw
+  confidence is still reported.
+- Transcript text is sanitized into valid UTF-8: whitespace is collapsed to
+  single spaces, surrounding whitespace is trimmed, segments are joined with
+  one space, and C0/C1/DEL control characters and invalid UTF-8 bytes are
+  dropped.
+- `whisper.cpp` and `ggml` logging is redirected to a no-op logger, and no
+  model data, audio, or transcript is logged at the default level. Audio is
+  processed in memory and never written to disk.
+- The optional build links static `libwhisper.a`, `libggml*.a`, and the C++
+  runtime (`-lstdc++ -ldl`). It uses CPU inference (`use_gpu = false`).
+- `whisper_full()` allocates its internal decoding buffers during
+  transcription. Like the native engine, Whisper currently runs on the daemon
+  main loop; moving heavy inference to a worker thread is Planned.
+
 ## API summary
 
 Public API in `poki_stt.h`:
 
-- `pokiSttConfigInit()` — defaults (`min_confidence = 50`).
-- `pokiSttEngineAvailable(name)` — `"native"` and `"auto"` are available.
-- `pokiSttCreate(engine, model_path, cfg, &stt)` — `engine` NULL/`"auto"`
-  selects `"native"`. `min_confidence` is clamped to `0..100`.
+- `pokiSttConfigInit()` — defaults (`min_confidence = 50`,
+  `language = "auto"`).
+- `pokiSttLanguageValid(language)` — `1` for `"auto"` or two lowercase
+  ASCII letters, `0` otherwise (including `NULL` and empty strings).
+- `pokiSttEngineAvailable(name)` — `"auto"` plus each compiled engine:
+  `"native"` always, `"whisper"` when built with `WITH_WHISPER=1`.
+- `pokiSttCreate(engine, model_path, cfg, &stt)` — `engine` is an engine name
+  or NULL/`"auto"` (try compiled engines in preference order: `whisper`,
+  then `native`; a format mismatch `POKI_EPARSE` falls through). `cfg` may be
+  NULL for defaults; empty `language` becomes `"auto"`; `min_confidence` is
+  clamped to `0..100`; invalid language is rejected before opening the model.
 - `pokiSttTranscribe(stt, pcm, samples, text, text_size, &confidence)` —
-  validates arguments, returns `POKI_OK`, `POKI_EINVAL`, or `POKI_EFULL`.
-  Below `min_confidence`, `text` is empty and raw confidence is still
-  reported. Digital silence returns empty text and confidence `0`.
+  validates arguments, returns `POKI_OK`, `POKI_EINVAL`, `POKI_EFULL`, or
+  `POKI_EIO`. Below `min_confidence`, `text` is empty and raw confidence is
+  still reported. Digital silence returns empty text and confidence `0`.
 - `pokiSttEngineName(stt)` — active engine id or `"none"`.
 - `pokiSttFree(stt)` — safe on `NULL`.
 
@@ -119,8 +212,9 @@ Config keys (documented in `poki.conf.example`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `stt.engine` | `native` | Compiled engine name. Unknown values fail startup. |
+| `stt.engine` | `auto` | `auto`, `native`, or `whisper` (when compiled). Unknown or unavailable values fail startup. |
 | `stt.model` | empty | Model path. Empty disables STT and utterance buffering. |
+| `stt.language` | `auto` | `auto` or a two-letter lowercase ISO-639-1 code. Invalid values fail startup. Native ignores it. |
 | `stt.min_confidence` | `50` | Minimum percent to emit text (`0..100`). |
 
 When `stt.model` is set, an active listen session enables the capture
@@ -177,6 +271,8 @@ rather than guessed.
 
 ## Planned extensions
 
-- Streaming/sequence models (CTC) for open-vocabulary dictation.
-- Optional model checksum pinning in config / `poki doctor`.
+- Worker thread for heavy STT inference so Whisper never blocks the main
+  event loop.
+- Streaming/sequence models for lower-latency dictation.
+- Config-time model checksum pinning and `poki doctor` model checks.
 - Additional engines registered through the same vtable.
