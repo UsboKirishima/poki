@@ -6,6 +6,7 @@
 *.dylib
 /build/
 /build-alsa/
+/build-whisper/
 /poki_fuzz_*
 *.gcda
 *.gcno
