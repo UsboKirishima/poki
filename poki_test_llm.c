@@ -5,6 +5,12 @@
 #include <string.h>
 
 static int test_formats_and_urls(void) {
+    ASSERT_TRUE(pokiLlmModelValid("gemini-2.5-flash"));
+    ASSERT_TRUE(pokiLlmModelValid("llama3.2:latest"));
+    ASSERT_TRUE(!pokiLlmModelValid(""));
+    ASSERT_TRUE(!pokiLlmModelValid(NULL));
+    ASSERT_TRUE(!pokiLlmModelValid("bad/model"));
+    ASSERT_TRUE(!pokiLlmModelValid("bad model"));
     ASSERT_EQ(pokiLlmFormatForProvider("openai"), POKI_LLM_FORMAT_OPENAI);
     ASSERT_EQ(pokiLlmFormatForProvider("deepseek"), POKI_LLM_FORMAT_OPENAI);
     ASSERT_EQ(pokiLlmFormatForProvider("xai"), POKI_LLM_FORMAT_OPENAI);

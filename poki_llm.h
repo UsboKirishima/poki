@@ -68,6 +68,11 @@ typedef struct pokiLlmRequest {
  * Pure request/response helpers
  * ==========================================================================*/
 
+/* Return 1 when `model` is a non-empty id matching [A-Za-z0-9._:-]{1,127},
+ * 0 otherwise. Model ids are placed into JSON and URL paths, never shell
+ * arguments, but the closed character set keeps both contexts unambiguous. */
+POKI_API int pokiLlmModelValid(const char *model);
+
 /* Return the wire format for a provider id/alias, or POKI_EINVAL if unknown. */
 POKI_API POKI_WARN_UNUSED_RESULT int pokiLlmFormatForProvider(const char *provider);
 

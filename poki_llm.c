@@ -108,8 +108,7 @@ static void writerJsonString(outWriter *w, const char *s) {
  * Validation helpers
  * ==========================================================================*/
 
-/* Return 1 if `model` is a non-empty allowed model id. */
-static int modelValid(const char *model) {
+int pokiLlmModelValid(const char *model) {
     size_t i = 0;
 
     if (model == NULL || model[0] == '\0' || strlen(model) >= POKI_LLM_MODEL_MAX) return 0;
@@ -196,7 +195,7 @@ int pokiLlmBuildRequest(int format, const char *model, const char *system_prompt
 
     if (out == NULL || out_size == 0) return POKI_EINVAL;
     out[0] = '\0';
-    if (prompt == NULL || !modelValid(model)) return POKI_EINVAL;
+    if (prompt == NULL || !pokiLlmModelValid(model)) return POKI_EINVAL;
     if (max_tokens < POKI_LLM_MIN_MAX_TOKENS || max_tokens > POKI_LLM_MAX_MAX_TOKENS)
         return POKI_EINVAL;
     if (format != POKI_LLM_FORMAT_OPENAI && format != POKI_LLM_FORMAT_ANTHROPIC &&
