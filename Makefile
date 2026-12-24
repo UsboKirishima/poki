@@ -15,7 +15,8 @@ MODE ?= release
 # scripts/setup-whisper.sh); the default build stays dependency-free.
 WITH_ALSA ?= 0
 WITH_WHISPER ?= 0
-BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)$(if $(filter 1,$(WITH_WHISPER)),-whisper,)
+WITH_CURL ?= 0
+BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)$(if $(filter 1,$(WITH_WHISPER)),-whisper,)$(if $(filter 1,$(WITH_CURL)),-curl,)
 OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)$(BUILD_VARIANT)
 ifeq ($(MODE),release)
 BIN_DIR := $(BUILD_DIR)$(BUILD_VARIANT)
@@ -46,8 +47,14 @@ WHISPER_LIBS := -Wl,--start-group $(WHISPER_ROOT)/lib/libwhisper.a \
 	$(WHISPER_ROOT)/lib/libggml.a $(WHISPER_ROOT)/lib/libggml-cpu.a \
 	$(WHISPER_ROOT)/lib/libggml-base.a -Wl,--end-group -lstdc++ -ldl
 endif
+CURL_CFLAGS :=
+CURL_LIBS :=
+ifeq ($(WITH_CURL),1)
+CURL_CFLAGS := -DPOKI_WITH_CURL=1 $(shell pkg-config --cflags libcurl 2>/dev/null)
+CURL_LIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
+endif
 BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden \
-	$(ALSA_CFLAGS) $(WHISPER_CFLAGS)
+	$(ALSA_CFLAGS) $(WHISPER_CFLAGS) $(CURL_CFLAGS)
 ifeq ($(WITH_ALSA),1)
 BASE_CFLAGS += -DPOKI_WITH_ALSA=1
 endif
@@ -77,7 +84,7 @@ LDFLAGS := -fsanitize=thread
 endif
 
 LIB_SRCS := poki_common.c poki_mem.c poki_log.c poki_vstr.c poki_text.c poki_intent.c \
-	poki_action.c poki_ring.c poki_config.c poki_evloop.c poki_ui.c poki_ipc.c \
+	poki_action.c poki_llm.c poki_ring.c poki_config.c poki_evloop.c poki_ui.c poki_ipc.c \
 	poki_state.c poki_auth.c poki_provider.c poki_audio.c poki_audio_fake.c poki_pcm.c poki_vad.c \
 	poki_capture.c poki_stt.c poki_stt_native.c
 ifeq ($(WITH_ALSA),1)
@@ -93,15 +100,15 @@ LIB := $(BIN_DIR)/libpoki.a
 DAEMON := $(BIN_DIR)/pokid
 CLI := $(BIN_DIR)/poki
 TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c \
-	poki_test_text.c poki_test_intent.c poki_test_action.c poki_test_ring.c \
-	poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
+	poki_test_text.c poki_test_intent.c poki_test_action.c poki_test_llm.c \
+	poki_test_ring.c poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
 	poki_test_auth.c poki_test_provider.c poki_test_pcm.c poki_test_vad.c poki_test_audio.c \
 	poki_test_capture.c poki_test_stt.c
 ifeq ($(WITH_WHISPER),1)
 TEST_SRCS += poki_test_stt_whisper.c
 endif
 TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
-LDLIBS := $(ALSA_LIBS) $(WHISPER_LIBS) -lm -lpthread
+LDLIBS := $(ALSA_LIBS) $(WHISPER_LIBS) $(CURL_LIBS) -lm -lpthread
 
 .PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
@@ -154,7 +161,7 @@ _tsan: dirs $(LIB) $(TEST_BINS)
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_text.h poki_intent.h poki_action.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; clang-format --dry-run --Werror $$files
+	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_text.h poki_intent.h poki_action.h poki_llm.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; clang-format --dry-run --Werror $$files
 
 lint:
 	@echo "== lint =="
