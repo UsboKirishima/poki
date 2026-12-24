@@ -78,6 +78,26 @@ static int pokiFormatForAlsa(snd_pcm_format_t format, uint8_t *out) {
     }
 }
 
+/* Prepare the PCM and explicitly start capture.
+ *
+ * snd_pcm_wait() only polls an already-running capture stream; in PREPARED
+ * state it just times out and no frames are ever read. Every prepare after an
+ * overrun or suspend therefore needs a matching snd_pcm_start(). */
+static int alsaPrepareAndStart(snd_pcm_t *pcm) {
+    int arc = snd_pcm_prepare(pcm);
+
+    if (arc < 0) {
+        pokiLogWarn("audio.alsa", "snd_pcm_prepare failed: %s", snd_strerror(arc));
+        return POKI_EIO;
+    }
+    arc = snd_pcm_start(pcm);
+    if (arc < 0) {
+        pokiLogWarn("audio.alsa", "snd_pcm_start failed: %s", snd_strerror(arc));
+        return POKI_EIO;
+    }
+    return POKI_OK;
+}
+
 /* Capture thread entry point. Uses snd_pcm_wait() so the stop flag is checked
  * at least every POKI_ALSA_WAIT_MS while no audio arrives. */
 static void *alsaThreadMain(void *arg) {
@@ -93,7 +113,10 @@ static void *alsaThreadMain(void *arg) {
         if (rc < 0) {
             if (rc == -EINTR) continue;
             if (rc == -EPIPE) {
-                (void)snd_pcm_prepare(a->pcm);
+                if (alsaPrepareAndStart(a->pcm) != POKI_OK) {
+                    b->cb(b->user, NULL, 0);
+                    break;
+                }
                 continue;
             }
             pokiLogWarn("audio.alsa", "snd_pcm_wait failed: %s", snd_strerror(rc));
@@ -108,14 +131,19 @@ static void *alsaThreadMain(void *arg) {
         }
         if (frames == -EAGAIN || frames == -EINTR) continue;
         if (frames == -EPIPE) {
-            (void)snd_pcm_prepare(a->pcm);
+            if (alsaPrepareAndStart(a->pcm) != POKI_OK) {
+                b->cb(b->user, NULL, 0);
+                break;
+            }
             continue;
         }
         if (frames == -ESTRPIPE) {
             /* Suspended by the system; resume may block briefly, so fall back
-             * to prepare on any failure. */
-            if (snd_pcm_resume(a->pcm) == -EAGAIN) {
-                (void)snd_pcm_prepare(a->pcm);
+             * to prepare/start on any failure. */
+            int rrc = snd_pcm_resume(a->pcm);
+            if (rrc < 0 && alsaPrepareAndStart(a->pcm) != POKI_OK) {
+                b->cb(b->user, NULL, 0);
+                break;
             }
             continue;
         }
@@ -242,16 +270,13 @@ fail:
     return rc == POKI_OK ? POKI_EIO : rc;
 }
 
-/* Prepare the PCM and spawn the capture thread. */
+/* Prepare and start the PCM, then spawn the capture thread. */
 static int alsaStart(pokiAudioBackend *b) {
     pokiAudioAlsa *a = (pokiAudioAlsa *)b->impl;
-    int arc = snd_pcm_prepare(a->pcm);
     int rc = 0;
 
-    if (arc < 0) {
-        pokiLogWarn("audio.alsa", "snd_pcm_prepare failed: %s", snd_strerror(arc));
-        return POKI_EIO;
-    }
+    rc = alsaPrepareAndStart(a->pcm);
+    if (rc != POKI_OK) return rc;
     atomic_store_explicit(&a->stop, 0, memory_order_release);
     rc = pthread_create(&a->thread, NULL, alsaThreadMain, b);
     if (rc != 0) return POKI_EIO;

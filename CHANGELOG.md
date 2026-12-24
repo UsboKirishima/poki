@@ -50,3 +50,4 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - Removed redundant header length write and stale `(void)uid` in `poki_ipc.c` and aligned `poki_ipc.h` header diagram with the 8-byte wire format.
 - Isolated object and binary directories per build mode (`build/obj/<mode>`, `build/<mode>/`) so sanitizer runs never reuse release objects; integration tests now honor `POKI_BIN_DIR`.
 - Optional `WITH_ALSA=1` builds use distinct `-alsa` object/binary directories so toggling the backend never reuses stale objects or archives.
+- ALSA capture now calls `snd_pcm_start()` after `snd_pcm_prepare()` at start and after overrun/suspend recovery. Previously `snd_pcm_wait()` only polled a PREPARED stream, timed out repeatedly, and captured zero frames.
