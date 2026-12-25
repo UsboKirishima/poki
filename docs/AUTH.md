@@ -1,9 +1,10 @@
 # Authentication and provider credentials
 
 `poki` is offline-first: cloud providers are **opt-in** and never contacted
-unless a future provider client is configured and invoked explicitly. This
-document defines how provider credentials are stored, resolved, and turned
-into authentication headers for every supported LLM/STT provider.
+unless the LLM client is enabled explicitly (`llm.enabled yes` in a
+`WITH_CURL=1` build). This document defines how provider credentials are
+stored, resolved, and turned into authentication headers for every supported
+provider.
 
 ## Supported providers
 
@@ -21,7 +22,7 @@ Design choices:
 - **Gemini keys are sent in a header**, not a `?key=` query parameter, so keys
   do not leak into proxy logs, shell history, or crash dumps.
 - **Claude always gets `anthropic-version`** from the provider metadata, so
-  every future request uses one pinned API version.
+  every request uses one pinned API version.
 - **The local provider needs no key by default.** Many local servers (Ollama,
   llama.cpp server, vLLM) are unauthenticated on loopback. If a local server
   is exposed with a bearer token, setting the key adds the header.
@@ -87,12 +88,21 @@ poki auth path                 # show the credentials file path
 argument, because argv is visible in `/proc/<pid>/cmdline` to the same user and
 often to other processes. `--json` switches output to machine-readable JSON.
 
-## Future provider client contract
+## LLM provider client
 
-A future HTTP provider client (not part of this iteration) must:
+`poki_llm` is compiled with `WITH_CURL=1` and invoked by the daemon only when
+`llm.enabled yes`. It follows these rules:
 
-- Build auth lines with `pokiProviderResolveAuth()` +
+- Resolve credentials with `pokiProviderResolveAuth()` and build headers with
   `pokiProviderBuildAuthHeader()` / `pokiProviderBuildExtraHeader()`.
-- Wipe resolved secret structs with `pokiProviderAuthClear()` after use.
+- Wipe resolved secret structs and header buffers before returning, including
+  on error paths.
 - Never log request headers or send credentials in URLs.
-- Stay opt-in and disabled unless a provider is explicitly configured.
+- Build OpenAI-compatible, Anthropic, or Gemini request bodies from sanitized
+  single-line text and parse responses with a strict bounded JSON scanner.
+- Reject redirects, non-TLS URLs except loopback `http://`, and URL query
+  strings, fragments, or userinfo. Bound the response body and total request
+  time with `llm.timeout_ms`, and support an optional atomic cancel flag.
+- Stay opt-in and disabled unless `llm.enabled yes` is set.
+- Currently run synchronously on the daemon main loop; moving the transport to
+  a worker thread is planned.

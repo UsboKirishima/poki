@@ -60,19 +60,34 @@ The foundation is in place, but poki is not yet a complete voice assistant.
     and trained locally with a small Python script.
   - `whisper`, an optional open-vocabulary engine built on a locally supplied
     `whisper.cpp` GGML model.
-- A configuration file loader, runtime state handling (`IDLE`/`MUTED`), local
-  credentials storage, and JSON output for the CLI.
+- Wake-word activation: with an STT model configured, `pokid` keeps a local
+  capture armed (unless muted). A transcript that starts with the configured
+  wake word (`poki` by default) either executes any trailing command or opens a
+  bounded follow-up command capture.
+- Deterministic Italian/English intent matching for volume, mute, media
+  transport, time, and date. Actions run allowlisted helpers with an argv
+  array, scrubbed environment, and no shell.
+- Opt-in LLM answers for unmatched commands (`llm.enabled`, requires a
+  `WITH_CURL=1` build). Requests go only to the configured provider, with
+  credentials from the `0600` credentials file or environment fallback.
+- A floating glass-style `poki-gui` card (optional `WITH_GUI=1` build with
+  GTK4 and `gtk4-layer-shell`) that polls sanitized UI state over the local
+  socket and falls back to an ordinary undecorated window when layer-shell is
+  unavailable. `poki ui` prints the same state from a terminal.
+- A configuration file loader with default XDG config search, runtime state
+  handling (`IDLE`/`MUTED`), local credentials storage, and JSON output for the
+  CLI.
 - An optional ALSA capture backend. The default build depends only on a C11
   compiler, libc, and `make`.
 
 **Not implemented yet**
 
-- Wake-word activation.
-- Intent matching, action dispatch, and the action set itself.
 - Text-to-speech.
-- An installer, distribution packages, and a stable configuration search path.
-- A background worker for heavy speech recognition. Whisper currently runs on
-  the daemon's main loop.
+- Broader action coverage (brightness, application launch, timers, power
+  management) and spoken confirmation for high-risk actions.
+- An installer, distribution packages, and man pages.
+- A background worker for heavy speech recognition, LLM HTTP requests, and
+  action helpers. Those currently run on the daemon's main loop.
 
 ## Quick start
 
@@ -92,17 +107,18 @@ The build leaves `pokid`, `poki`, and the static `libpoki.a` under `build/`.
 A C11 compiler, `make`, and a POSIX libc are enough for the core build. The
 optional parts have their own requirements:
 
-| Distribution | Core build | ALSA backend | Whisper engine |
-|---|---|---|---|
-| Debian/Ubuntu | `build-essential clang make` | `libasound2-dev` | `cmake g++ curl ca-certificates` |
-| Fedora | `gcc clang make` | `alsa-lib-devel` | `cmake gcc-c++ curl ca-certificates` |
-| Arch | `base-devel clang` | `alsa-lib` | `cmake gcc curl ca-certificates` |
-| Alpine | `build-base clang` | `alsa-lib-dev` | `cmake g++ curl ca-certificates` |
+| Distribution | Core build | ALSA backend | Whisper engine | LLM transport (`WITH_CURL=1`) | Floating GUI (`WITH_GUI=1`) |
+|---|---|---|---|---|---|
+| Debian/Ubuntu | `build-essential clang make` | `libasound2-dev` | `cmake g++ curl ca-certificates` | `libcurl4-openssl-dev` | `libgtk-4-dev libgtk4-layer-shell-dev` |
+| Fedora | `gcc clang make` | `alsa-lib-devel` | `cmake gcc-c++ curl ca-certificates` | `libcurl-devel` | `gtk4-devel gtk4-layer-shell-devel` |
+| Arch | `base-devel clang` | `alsa-lib` | `cmake gcc curl ca-certificates` | `libcurl` | `gtk4 gtk4-layer-shell` |
+| Alpine | `build-base clang` | `alsa-lib-dev` | `cmake g++ curl ca-certificates` | `curl-dev` | `gtk4-dev gtk4-layer-shell-dev` |
 
 The model trainer and integration tests use only Python 3 and its standard
-library. The ALSA build also uses `pkg-config` to locate the library.
-Downloading the optional Whisper sources or models needs `curl` or `wget`; the
-setup scripts also use `sha256sum`, `shasum`, or `openssl`.
+library. Optional builds use `pkg-config` to locate ALSA, libcurl, GTK4, and
+`gtk4-layer-shell-0`. Downloading the optional Whisper sources or models needs
+`curl` or `wget`; the setup scripts also use `sha256sum`, `shasum`, or
+`openssl`.
 
 ### Core build
 
@@ -141,9 +157,39 @@ make WITH_WHISPER=1 test
 to `$XDG_DATA_HOME/poki/models/` by default. See `docs/STT.md` for versions,
 checksums, model behavior, and the native engine's model format.
 
-There is no installation target yet. The reference systemd user unit in
-`packaging/pokid.service` shows the intended deployment shape, but packaging
-and a configuration file search path remain to be designed.
+### Optional LLM transport
+
+The provider client is compiled only with `WITH_CURL=1`; it remains disabled
+at runtime until `llm.enabled yes` is set. Without both, unmatched speech never
+leaves the machine.
+
+```sh
+make WITH_CURL=1
+make WITH_CURL=1 test
+```
+
+### Optional floating GUI
+
+`poki-gui` is a small GTK4 display client built with `WITH_GUI=1`. It asks for
+the GTK4 and `gtk4-layer-shell-0` pkg-config modules; runtime needs a Wayland
+session with a compositor that supports wlr-layer-shell (for example sway,
+Hyprland, or KDE Plasma) for the floating overlay, otherwise GTK opens a normal
+window. Combine it with the LLM transport for free-form answers:
+
+```sh
+make WITH_CURL=1 WITH_GUI=1
+make WITH_CURL=1 WITH_GUI=1 test
+```
+
+`poki-gui` takes `--socket PATH` (default `$XDG_RUNTIME_DIR/poki/pokid.sock`)
+and `--exit-on-disconnect`; the daemon passes both when it autostarts the card.
+It exits when no daemon socket is reachable and can be launched manually to
+watch UI state alongside the daemon.
+
+The binaries live in `build/`, `build-curl/`, `build-gui/`, or
+`build-curl-gui/` depending on the enabled options. There is no installation
+target yet. The reference systemd user unit in `packaging/pokid.service` shows
+an intended deployment shape, but packaging remains to be designed.
 
 ## Usage
 
@@ -153,8 +199,9 @@ Run the daemon in the foreground in one terminal:
 ./build/pokid --config /path/to/poki.conf
 ```
 
-Without `--config`, the daemon starts with built-in defaults. In another
-terminal:
+Without `--config`, the daemon loads `$XDG_CONFIG_HOME/poki/poki.conf`
+(fallback `~/.config/poki/poki.conf`), then `/etc/poki/poki.conf` if present,
+or uses built-in defaults. In another terminal:
 
 | Command | Purpose |
 |---|---|
@@ -162,6 +209,7 @@ terminal:
 | `poki status` | Print daemon state and the last listen result. |
 | `poki mute` / `poki unmute` | Stop or resume listening. |
 | `poki listen` | Run one push-to-talk capture and transcription session. |
+| `poki ui` | Print the current floating-card display state. |
 | `poki auth ...` | Manage provider credentials. |
 | `poki doctor` | Run basic runtime and socket checks. |
 
@@ -169,6 +217,7 @@ Every command accepts `--json` before the command name. For example:
 
 ```sh
 ./build/poki status
+./build/poki ui
 ./build/poki --json listen
 ./build/poki --json status
 ```
@@ -178,6 +227,14 @@ for the session to end. The result is one of `speech`, `no_speech`, `timeout`,
 or `cancelled`. When a speech-to-text model is configured, a speech session
 adds `utterance_samples`, `utterance_truncated`, `stt`, `confidence`, and a
 trailing `text` field. JSON mode also emits an escaped `"text"` value.
+
+With `stt.model` configured and `wake.enabled yes`, the daemon arms a local
+wake capture after startup and after each completed command. Say the wake word
+alone to hear the card's listening state, then speak the command; or say both
+in one phrase (`poki che ore sono`). Deterministic intents run immediately.
+Anything else goes to the configured LLM only when `llm.enabled yes`; replies
+and errors are published to the UI state, read by `poki-gui`, and hidden after
+`ui.hide_ms`. `poki mute` stops capture until `poki unmute`.
 
 The daemon logs lifecycle events and counters at the default level. Transcripts
 are available only when debug logging is enabled, and audio is never written to
@@ -202,16 +259,19 @@ printf 'sk-...\n' | ./build/poki auth set openai
 ./build/poki auth remove openai
 ```
 
-Credentials are not used for any network request yet. `docs/AUTH.md` documents
-the storage format, resolution order, and header conventions.
+Credentials are used only when `llm.enabled yes` sends an unmatched command
+to the configured provider. `docs/AUTH.md` documents the storage format,
+resolution order, header conventions, and LLM transport behavior.
 
 ## Configuration
 
-The daemon reads a plain text configuration file passed with `--config`. The
-format is one `key value` pair per line, with `#` comments and a separate
+The daemon reads a plain text configuration file passed with `--config`, or
+searches the default user/system paths when none is given. The format is one
+`key value` pair per line, with `#` comments and a separate
 `provider <name> <key> <value>` directive. `poki.conf.example` documents every
 recognised key, including audio capture, voice activity detection, listen
-timeouts, and speech-to-text settings.
+timeouts, speech-to-text, wake word, optional LLM, and GUI settings. Keys that
+look secret-bearing (including `llm.max_tokens`) require mode `0600`.
 
 A minimal configuration for local transcription with Whisper looks like this:
 
@@ -241,38 +301,67 @@ back to the native engine when the model is in the native format. `stt.language`
 accepts `auto` or a two-letter lowercase ISO-639-1 code. `stt.model` left empty
 disables transcription and leaves the daemon as a capture and VAD service.
 
+A wake-word, opt-in LLM, and GUI configuration looks like this:
+
+```conf
+wake.enabled yes
+wake.word poki
+wake.command_timeout_ms 10000
+
+llm.enabled yes
+llm.provider gemini
+llm.model gemini-2.5-flash
+llm.max_tokens 256
+llm.timeout_ms 15000
+
+ui.hide_ms 8000
+ui.autostart yes
+# ui.binary /home/user/.local/bin/poki-gui
+```
+
+Credentials are not stored in `poki.conf`; use `poki auth set gemini`. When
+`llm.base_url` is set, it must be `https://` or loopback `http://` with no
+query, fragment, or userinfo. `ui.binary`, when set, must be an absolute
+executable regular file not writable by group or others.
+
 ## Architecture
 
-The current audio path is deliberately short:
+The current path is deliberately short:
 
 ```text
 capture backend -> single-producer/single-consumer ring -> PCM conversion
       -> voice activity detection -> utterance buffer -> speech-to-text
+      -> wake-word match -> intent match -> allowlisted action -> result
+                              \-> optional opt-in LLM request -> reply
+                                                                  |
+                         pokiUiState -> UI_STATE IPC -> poki-gui / poki ui
 ```
 
 The audio callback only copies frames into the ring. It does not allocate,
 lock, log, or call into an engine. The daemon owns configuration, IPC, timers,
 and state transitions on a single event loop. Model loading is lazy, so an
-idle daemon does not pay for a model it has not needed.
+idle daemon does not pay for a model it has not needed. The GUI is a separate
+stateless client that polls the sanitized state snapshot over the same `0600`
+socket; it is spawned lazily by `pokid` when `ui.autostart yes`.
 
-The planned conversational path extends the graph after the VAD:
-
-```text
-wake word -> intent matching -> action dispatch -> text-to-speech
-```
-
-Those stages are not present yet. `docs/STT.md` describes the speech engines
-in detail; further architecture notes will be added as the action layer takes
-shape.
+Speech-to-text, optional LLM requests, and action helper waits still execute on
+the main loop; moving them to workers is planned. `docs/STT.md` describes the
+speech engines in detail.
 
 ## Security and privacy
 
 Privacy is treated as a property of the architecture, not a setting:
 
-- No telemetry, and no network connections by default.
+- No telemetry, and no network connections by default. The only network path
+  is the opt-in LLM client (`llm.enabled yes` with `WITH_CURL=1`), which sends
+  the sanitized command and optional system prompt to the selected provider
+  over TLS or loopback; credentials travel in headers, never URLs.
 - Audio and transcripts remain in memory and are never persisted.
 - Spoken input is data. The design forbids passing transcripts to a shell or
-  building command lines from unparsed speech.
+  building command lines from unparsed speech; deterministic actions receive
+  parsed enum values and bounded integers only.
+- The GUI receives already-sanitized single-line state and re-sanitizes it; it
+  reads no audio and writes no files.
 - Local IPC uses a Unix socket in `$XDG_RUNTIME_DIR/poki/` with directory mode
   `0700`, socket mode `0600`, and same-UID peer verification.
 - `pokid` refuses to run as root unless `--allow-root` is passed, and applies
@@ -288,15 +377,17 @@ See `SECURITY.md` for the reporting process and the full threat model.
 Performance claims will only be published with measurements. The intended
 budget is modest: negligible idle CPU, low memory use without a loaded model,
 and a short path from the end of speech to a transcription result. The present
-implementation runs speech recognition on the main loop, so a loaded Whisper
-model can pause IPC while it decodes. Moving inference to a worker thread is a
-priority before performance figures are documented.
+implementation runs speech recognition, LLM HTTP requests, and action helper
+waits on the main loop, so a loaded Whisper model or slow provider can pause
+IPC while it works. Moving blocking work to worker threads is a priority
+before performance figures are documented.
 
 ## Testing and development
 
 ```sh
 make test              # unit tests and CLI/daemon integration
 make test-integration  # integration only
+make WITH_CURL=1 WITH_GUI=1 test  # also cover mock LLM and GUI CLI flags
 make asan              # AddressSanitizer + UndefinedBehaviorSanitizer
 make ubsan             # UndefinedBehaviorSanitizer
 make tsan              # ThreadSanitizer
@@ -308,7 +399,9 @@ make docs-check        # configuration example consistency
 Tests are self-contained. They use temporary directories and the `fake` audio
 backend, so they need no microphone, network access, or real system settings.
 With `WITH_WHISPER=1`, unit tests additionally cover the Whisper model loader
-and failure paths; transcribing real audio requires a downloaded model.
+and failure paths; transcribing real audio requires a downloaded model. With
+`WITH_CURL=1`, the integration test exercises the LLM request path against a
+local loopback mock server; no test contacts the internet.
 
 Development conventions and commit expectations live in `CONTRIBUTING.md`.
 

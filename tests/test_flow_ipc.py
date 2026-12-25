@@ -63,6 +63,7 @@ def test_listen():
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         tmp = pathlib.Path(td)
         fixture = tmp / 'fixture.pcm'
         write_fixture(fixture, True)
@@ -119,6 +120,7 @@ def test_listen_with_stt():
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         tmp = pathlib.Path(td)
         fixture = tmp / 'fixture.pcm'
         write_fixture(fixture, True)
@@ -163,11 +165,226 @@ def test_listen_with_stt():
         assert label not in log, log
 
 
+def poll_ui(env, want_mode, timeout=5.0):
+    """Poll `poki ui` until the daemon publishes the requested mode."""
+    deadline = time.time() + timeout
+    last = ''
+    while time.time() < deadline:
+        p = run([str(POKI), 'ui'], env, check=False)
+        last = p.stdout.strip()
+        if p.returncode == 0 and f'mode={want_mode}' in last:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f'UI never reached mode={want_mode}; last={last!r}')
+
+
+def write_wake_config(tmp, fixture, model, extra=''):
+    conf = tmp / 'poki.conf'
+    conf.write_text(
+        'log_level error\n'
+        'audio.backend fake\n'
+        f'audio.device {fixture}\n'
+        'audio.sample_rate 16000\n'
+        'audio.channels 1\n'
+        'audio.format s16le\n'
+        'vad.calibration_ms 40\n'
+        'vad.min_speech_ms 40\n'
+        'vad.hangover_ms 100\n'
+        'vad.adapt_noise no\n'
+        'listen.timeout_ms 5000\n'
+        'stt.engine auto\n'
+        f'stt.model {model}\n'
+        'stt.language it\n'
+        'stt.min_confidence 50\n'
+        'wake.enabled yes\n'
+        'wake.word poki\n'
+        'ui.autostart no\n'
+        'ui.hide_ms 0\n'
+        + extra
+    )
+    # llm.max_tokens contains "token", so the loader treats configs with it as
+    # secret-bearing and requires mode 0600 (same rule as provider keys).
+    conf.chmod(0o600)
+    return conf
+
+
+def test_wake_action():
+    """Wake word plus a deterministic phrase executes locally and updates UI."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        tmp = pathlib.Path(td)
+        fixture = tmp / 'fixture.pcm'
+        model = tmp / 'model.bin'
+        write_fixture(fixture, True)
+        write_test_model(model, 'Poki, che ore sono?')
+        conf = write_wake_config(tmp, fixture, model)
+        proc, sock = start_daemon(env, ['--config', str(conf)])
+        try:
+            line = poll_ui(env, 'reply')
+            assert line.startswith('seq='), line
+            assert ' text=Sono le ' in line and line.endswith('.'), line
+            p = run([str(POKI), '--json', 'ui'], env)
+            obj = json.loads(p.stdout)
+            assert obj['ok'] is True and obj['cmd'] == 'ui', obj
+            assert 'mode=reply' in obj['response'], obj
+            p = run([str(POKI), 'status'], env)
+            assert 'mode=wake' in p.stdout, p.stdout
+        finally:
+            stop_daemon(proc)
+
+
+def test_wake_unknown_without_llm():
+    """Unmatched speech with llm.enabled=no produces a safe error card."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        tmp = pathlib.Path(td)
+        fixture = tmp / 'fixture.pcm'
+        model = tmp / 'model.bin'
+        write_fixture(fixture, True)
+        write_test_model(model, 'poki raccontami una storia')
+        conf = write_wake_config(tmp, fixture, model, 'llm.enabled no\n')
+        proc, sock = start_daemon(env, ['--config', str(conf)])
+        try:
+            line = poll_ui(env, 'error')
+            assert 'Comando non riconosciuto' in line, line
+        finally:
+            stop_daemon(proc)
+
+
+def test_wake_llm_mock():
+    """Wake + open question goes to an opt-in local OpenAI-compatible mock."""
+    import http.server, threading
+
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', '0'))
+            body = self.rfile.read(n)
+            requests.append((self.path, self.headers.get('Authorization'), body))
+            out = json.dumps({
+                'choices': [{'message': {'role': 'assistant',
+                                         'content': 'Risposta mock: 42'}}]
+            }).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env = os.environ.copy()
+            env['XDG_RUNTIME_DIR'] = td
+            env['XDG_CONFIG_HOME'] = td
+            env.pop('POKI_LOCAL_API_KEY', None)
+            tmp = pathlib.Path(td)
+            fixture = tmp / 'fixture.pcm'
+            model = tmp / 'model.bin'
+            write_fixture(fixture, True)
+            write_test_model(model, 'poki raccontami una barzelletta')
+            extra = (
+                'llm.enabled yes\n'
+                'llm.provider local\n'
+                'llm.model mock\n'
+                f'llm.base_url http://127.0.0.1:{port}/v1\n'
+                'llm.max_tokens 64\n'
+                'llm.timeout_ms 5000\n'
+            )
+            conf = write_wake_config(tmp, fixture, model, extra)
+            proc, sock = start_daemon(env, ['--config', str(conf)])
+            try:
+                line = poll_ui(env, 'reply')
+                assert 'Risposta mock: 42' in line, line
+                assert requests, 'mock LLM never called'
+                path, auth, body = requests[0]
+                assert path == '/v1/chat/completions', path
+                assert auth is None, auth
+                req = json.loads(body.decode())
+                assert req['model'] == 'mock', req
+                assert 'raccontami una barzelletta' in req['messages'][1]['content'], req
+            finally:
+                stop_daemon(proc)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_default_config_path():
+    """Without --config, pokid loads $XDG_CONFIG_HOME/poki/poki.conf."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        confdir = pathlib.Path(td) / 'poki'
+        confdir.mkdir()
+        (confdir / 'poki.conf').write_text('audio.format bogus\n')
+        p = run([str(POKID)], env, check=False)
+        assert p.returncode != 0 and 'audio.format' in p.stdout, p.stdout
+
+
+def test_llm_requires_curl_build():
+    """Enabling LLM in a build without libcurl fails startup clearly."""
+    if os.environ.get('POKI_WITH_CURL') == '1':
+        return
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        conf = pathlib.Path(td) / 'llm.conf'
+        conf.write_text('llm.enabled yes\n')
+        p = run([str(POKID), '--config', str(conf)], env, check=False)
+        assert p.returncode != 0 and 'WITH_CURL=1' in p.stdout, p.stdout
+
+
+def test_gui_cli_flags():
+    """When built, poki-gui exposes help/version and rejects bad options."""
+    if os.environ.get('POKI_WITH_GUI') != '1':
+        return
+    gui = str(BIN_DIR / 'poki-gui')
+    p = run([gui, '--version'], os.environ.copy())
+    assert 'poki-gui ' in p.stdout, p.stdout
+    p = run([gui, '--help'], os.environ.copy())
+    assert '--socket' in p.stdout and '--exit-on-disconnect' in p.stdout, p.stdout
+    p = run([gui, '--bogus'], os.environ.copy(), check=False)
+    assert p.returncode == 2 and 'bogus' in p.stdout, p.stdout
+
+
+def test_invalid_llm_config():
+    """Unsafe base URLs and unknown providers fail startup clearly."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        for name, text, needle in [
+            ('bad-url.conf', 'llm.enabled yes\nllm.provider local\nllm.base_url http://example.com/v1\n', 'llm.base_url'),
+            ('bad-provider.conf', 'llm.provider nope\n', 'llm.provider'),
+            ('bad-model.conf', 'llm.model bad/model\n', 'llm.model'),
+            ('bad-wake.conf', 'wake.word ???\n', 'wake.word'),
+        ]:
+            conf = pathlib.Path(td) / name
+            conf.write_text(text)
+            p = run([str(POKID), '--config', str(conf)], env, check=False)
+            assert p.returncode != 0 and needle in p.stdout, (name, p.stdout)
+
+
 def test_invalid_stt_engine_config():
     """An unknown stt.engine must fail startup with a clear message."""
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         conf = pathlib.Path(td) / 'bad-stt.conf'
         conf.write_text('stt.engine bogus\n')
         p = run([str(POKID), '--config', str(conf)], env, check=False)
@@ -180,6 +397,7 @@ def test_invalid_stt_language_config():
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         conf = pathlib.Path(td) / 'bad-language.conf'
         conf.write_text('stt.language it-IT\n')
         p = run([str(POKID), '--config', str(conf)], env, check=False)
@@ -192,6 +410,7 @@ def test_invalid_audio_config():
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         conf = pathlib.Path(td) / 'bad.conf'
         conf.write_text('audio.format bogus\n')
         p = run([str(POKID), '--config', str(conf)], env, check=False)
@@ -268,6 +487,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         env = os.environ.copy()
         env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
         # start daemon
         proc = subprocess.Popen([str(POKID)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         sock = pathlib.Path(td) / 'poki' / 'pokid.sock'
@@ -295,6 +515,14 @@ def main():
         stop_daemon(proc)
     test_listen()
     test_listen_with_stt()
+    test_wake_action()
+    test_wake_unknown_without_llm()
+    if os.environ.get('POKI_WITH_CURL') == '1':
+        test_wake_llm_mock()
+    test_default_config_path()
+    test_llm_requires_curl_build()
+    test_gui_cli_flags()
+    test_invalid_llm_config()
     test_invalid_stt_engine_config()
     test_invalid_stt_language_config()
     test_invalid_audio_config()

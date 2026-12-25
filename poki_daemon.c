@@ -25,21 +25,28 @@
  * the daemon is quiet and releases the device while idle.
  */
 
+#include "poki_action.h"
 #include "poki_audio.h"
 #include "poki_capture.h"
 #include "poki_common.h"
 #include "poki_config.h"
 #include "poki_evloop.h"
+#include "poki_intent.h"
 #include "poki_ipc.h"
+#include "poki_llm.h"
 #include "poki_log.h"
 #include "poki_mem.h"
+#include "poki_provider.h"
 #include "poki_state.h"
 #include "poki_stt.h"
+#include "poki_text.h"
+#include "poki_uistate.h"
 #include "poki_vad.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,8 +54,9 @@
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* =============================================================================
@@ -69,6 +77,25 @@
 #define POKI_CFG_MS_MAX 60000
 #define POKI_CFG_STT_ENGINE_MAX 32
 #define POKI_CFG_STT_MODEL_MAX 512
+#define POKI_CFG_WAKE_WORD_MAX 64
+#define POKI_CFG_PROVIDER_MAX 32
+#define POKI_CFG_SYSTEM_MAX 512
+#define POKI_CFG_UI_BINARY_MAX 512
+#define POKI_CFG_LLM_TOKENS_DEFAULT 256
+#define POKI_CFG_LLM_TIMEOUT_DEFAULT_MS 15000
+#define POKI_CFG_WAKE_COMMAND_TIMEOUT_MS 10000
+#define POKI_CFG_UI_HIDE_DEFAULT_MS 8000
+#define POKI_DAEMON_ENV_MAX 16u  /* Environment entries forwarded to poki-gui. */
+#define POKI_DAEMON_ENV_LEN 512u /* Bytes per KEY=VALUE entry. */
+
+/* Capture session purpose. Distinguishes push-to-talk from the wake-word
+ * pipeline; all sessions share the same ring/PCM/VAD/capture machinery. */
+enum pokiListenMode {
+    POKI_LISTEN_NONE = 0,    /* No active capture session. */
+    POKI_LISTEN_WAKE = 1,    /* Continuous wait for the wake word. */
+    POKI_LISTEN_COMMAND = 2, /* Bounded capture after a bare wake word. */
+    POKI_LISTEN_PTT = 3      /* Manual `poki listen` push-to-talk session. */
+};
 
 /* Speech-to-text session state reported in LISTEN_STATUS. */
 enum pokiSttSessionState {
@@ -111,7 +138,31 @@ struct pokiDaemon {
     int capture_fd;         /* Registered capture eventfd, or -1. */
     int listen_timer;       /* One-shot timeout timer id, or -1. */
     int listening;          /* 1 between LISTEN_START and finish. */
+    int listen_mode;        /* enum pokiListenMode. */
     char listen_result[32]; /* "idle", "listening", "speech", ... */
+
+    /* Wake-word and command pipeline configuration. */
+    int wake_enabled;                       /* 1: keep a wake capture armed. */
+    char wake_word[POKI_CFG_WAKE_WORD_MAX]; /* Configured wake word. */
+    int wake_command_timeout_ms;            /* Bound for a bare-wake command. */
+
+    /* Optional network LLM configuration (opt-in via llm.enabled). */
+    int llm_enabled;                             /* 1: send unmatched commands. */
+    char llm_provider[POKI_CFG_PROVIDER_MAX];    /* Registry id/alias. */
+    char llm_model[POKI_LLM_MODEL_MAX];          /* Provider model id. */
+    char llm_system_prompt[POKI_CFG_SYSTEM_MAX]; /* Optional system prompt. */
+    char llm_base_url[POKI_LLM_BASE_URL_MAX];    /* Optional endpoint override. */
+    int llm_max_tokens;                          /* Output token bound. */
+    int llm_timeout_ms;                          /* Total HTTP timeout. */
+
+    /* GUI display state and optional poki-gui autostart. */
+    pokiUiState ui;                         /* Sanitized daemon -> GUI state. */
+    int ui_hide_timer;                      /* Auto-hide timer id, or -1. */
+    int ui_hide_ms;                         /* 0 disables auto-hide. */
+    int ui_autostart;                       /* 1: spawn poki-gui on demand. */
+    char ui_binary[POKI_CFG_UI_BINARY_MAX]; /* Optional absolute GUI path. */
+    pid_t gui_pid;                          /* Tracked GUI child, or 0. */
+    int gui_resolve_warned;                 /* Avoid repeating missing warning. */
 
     /* Last finished session's snapshot, for status after capture is closed. */
     pokiCaptureStats last_stats;
@@ -310,6 +361,81 @@ static int loadListenConfig(struct pokiDaemon *d) {
     rc = cfgGetIntDefault(&d->cfg, "stt.min_confidence", POKI_STT_MIN_CONFIDENCE_DEFAULT, 0, 100,
                           &d->stt_min_confidence);
     if (rc != POKI_OK) return rc;
+
+    /* Wake-word pipeline. It needs an STT model; without one the daemon
+     * simply stays idle and only explicit `poki listen` captures run. */
+    rc = cfgGetBoolDefault(&d->cfg, "wake.enabled", 1, &d->wake_enabled);
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetStringDefault(&d->cfg, "wake.word", "poki", d->wake_word, sizeof(d->wake_word));
+    if (rc != POKI_OK) return rc;
+    {
+        char norm[POKI_CFG_WAKE_WORD_MAX];
+        if (pokiTextNormalize(d->wake_word, norm, sizeof(norm)) != POKI_OK || norm[0] == '\0') {
+            fprintf(stderr, "pokid: invalid config wake.word (must contain letters or digits)\n");
+            return POKI_EINVAL;
+        }
+    }
+    rc = cfgGetIntDefault(&d->cfg, "wake.command_timeout_ms", POKI_CFG_WAKE_COMMAND_TIMEOUT_MS,
+                          1000, POKI_CFG_TIMEOUT_MAX_MS, &d->wake_command_timeout_ms);
+    if (rc != POKI_OK) return rc;
+
+    /* Optional LLM answer path. Disabled by default; enabling it is the only
+     * way unmatched spoken commands can leave the machine. */
+    rc = cfgGetBoolDefault(&d->cfg, "llm.enabled", 0, &d->llm_enabled);
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetStringDefault(&d->cfg, "llm.provider", "local", d->llm_provider,
+                             sizeof(d->llm_provider));
+    if (rc != POKI_OK) return rc;
+    if (pokiProviderFind(d->llm_provider) == NULL) {
+        fprintf(stderr, "pokid: invalid config llm.provider (unknown provider '%s')\n",
+                d->llm_provider);
+        return POKI_EINVAL;
+    }
+    rc = cfgGetStringDefault(&d->cfg, "llm.model", "llama3.2", d->llm_model, sizeof(d->llm_model));
+    if (rc != POKI_OK) return rc;
+    if (!pokiLlmModelValid(d->llm_model)) {
+        fprintf(stderr,
+                "pokid: invalid config llm.model (use letters, digits, '.', '_', '-', ':')\n");
+        return POKI_EINVAL;
+    }
+    rc = cfgGetStringDefault(&d->cfg, "llm.system_prompt", "", d->llm_system_prompt,
+                             sizeof(d->llm_system_prompt));
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetStringDefault(&d->cfg, "llm.base_url", "", d->llm_base_url, sizeof(d->llm_base_url));
+    if (rc != POKI_OK) return rc;
+    if (d->llm_base_url[0] != '\0' && !pokiLlmUrlAllowed(d->llm_base_url)) {
+        fprintf(stderr,
+                "pokid: invalid config llm.base_url (must be https://, or http:// to loopback, "
+                "without query/fragment/userinfo)\n");
+        return POKI_EINVAL;
+    }
+    rc = cfgGetIntDefault(&d->cfg, "llm.max_tokens", POKI_CFG_LLM_TOKENS_DEFAULT,
+                          POKI_LLM_MIN_MAX_TOKENS, POKI_LLM_MAX_MAX_TOKENS, &d->llm_max_tokens);
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetIntDefault(&d->cfg, "llm.timeout_ms", POKI_CFG_LLM_TIMEOUT_DEFAULT_MS,
+                          POKI_LLM_MIN_TIMEOUT_MS, POKI_LLM_MAX_TIMEOUT_MS, &d->llm_timeout_ms);
+    if (rc != POKI_OK) return rc;
+#if !defined(POKI_WITH_CURL) || !POKI_WITH_CURL
+    if (d->llm_enabled) {
+        fprintf(stderr,
+                "pokid: invalid config llm.enabled (this build has no HTTP transport; rebuild "
+                "with WITH_CURL=1)\n");
+        return POKI_EINVAL;
+    }
+#endif
+
+    /* GUI state snapshot lifecycle and optional poki-gui autostart. */
+    rc = cfgGetIntDefault(&d->cfg, "ui.hide_ms", POKI_CFG_UI_HIDE_DEFAULT_MS, 0,
+                          POKI_CFG_TIMEOUT_MAX_MS, &d->ui_hide_ms);
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetBoolDefault(&d->cfg, "ui.autostart", 1, &d->ui_autostart);
+    if (rc != POKI_OK) return rc;
+    rc = cfgGetStringDefault(&d->cfg, "ui.binary", "", d->ui_binary, sizeof(d->ui_binary));
+    if (rc != POKI_OK) return rc;
+    if (d->ui_binary[0] != '\0' && d->ui_binary[0] != '/') {
+        fprintf(stderr, "pokid: invalid config ui.binary (expected an absolute path)\n");
+        return POKI_EINVAL;
+    }
     return POKI_OK;
 }
 
@@ -318,6 +444,42 @@ static int loadListenConfig(struct pokiDaemon *d) {
  * Arguments:  prog is argv[0] executable name. */
 static void usage(const char *prog) {
     printf("Usage: %s [--help] [--version] [--config PATH] [--allow-root]\n", prog);
+}
+
+/* Load the first existing default config file, if any: the user XDG config
+ * path, then /etc/poki/poki.conf. Returns POKI_OK when a file was loaded,
+ * POKI_ENOTFOUND when none exists, or a loader error after reporting it. */
+static int loadDefaultConfig(struct pokiDaemon *d) {
+    char path[512];
+    struct stat st;
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = 0;
+
+    if (xdg != NULL && xdg[0] != '\0') {
+        n = snprintf(path, sizeof(path), "%s/poki/poki.conf", xdg);
+        if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0) {
+            int rc = pokiConfigLoad(&d->cfg, path);
+            if (rc != POKI_OK) return rc;
+            snprintf(d->config_path, sizeof(d->config_path), "%s", path);
+            return POKI_OK;
+        }
+    } else if (home != NULL && home[0] == '/') {
+        n = snprintf(path, sizeof(path), "%s/.config/poki/poki.conf", home);
+        if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0) {
+            int rc = pokiConfigLoad(&d->cfg, path);
+            if (rc != POKI_OK) return rc;
+            snprintf(d->config_path, sizeof(d->config_path), "%s", path);
+            return POKI_OK;
+        }
+    }
+    if (stat("/etc/poki/poki.conf", &st) == 0) {
+        int rc = pokiConfigLoad(&d->cfg, "/etc/poki/poki.conf");
+        if (rc != POKI_OK) return rc;
+        snprintf(d->config_path, sizeof(d->config_path), "%s", "/etc/poki/poki.conf");
+        return POKI_OK;
+    }
+    return POKI_ENOTFOUND;
 }
 
 /* Refuse running with effective UID 0 unless the caller opted in.
@@ -436,6 +598,27 @@ static const char *sttSessionStateName(int state) {
     }
 }
 
+/* Return the stable lowercase label for a listen mode. */
+static const char *listenModeName(int mode) {
+    switch (mode) {
+        case POKI_LISTEN_WAKE:
+            return "wake";
+        case POKI_LISTEN_COMMAND:
+            return "command";
+        case POKI_LISTEN_PTT:
+            return "ptt";
+        default:
+            return "none";
+    }
+}
+
+/* Forward declarations for the wake/command/UI pipeline. */
+static void processCommand(struct pokiDaemon *d, const char *text);
+static void maybeStartWake(struct pokiDaemon *d);
+static void onListenFinished(struct pokiDaemon *d, int mode, const char *result);
+static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcFrame *resp);
+static void daemonUiSet(struct pokiDaemon *d, int mode, const char *text);
+
 /* Create the configured STT engine on first use. The model is never loaded
  * while pokid sits idle, matching the lazy-model startup rule. Model loading
  * and Whisper inference can take seconds and currently run on the main loop;
@@ -477,11 +660,12 @@ static void fillListenStatus(struct pokiDaemon *d, char *buf, size_t buf_size) {
         backend = d->last_backend[0] != '\0' ? d->last_backend : "none";
     }
     snprintf(buf, buf_size,
-             "state=%s listening=%s result=%s backend=%s frames=%llu speech_frames=%llu "
-             "speech_starts=%llu speech_ends=%llu dropped_bytes=%llu eos=%d "
-             "utterance_samples=%llu utterance_truncated=%d stt=%s confidence=%d text=%s",
-             stateName(d->state), d->listening ? "yes" : "no", d->listen_result, backend,
-             (unsigned long long)st.frames, (unsigned long long)st.speech_frames,
+             "state=%s listening=%s mode=%s result=%s backend=%s frames=%llu "
+             "speech_frames=%llu speech_starts=%llu speech_ends=%llu dropped_bytes=%llu "
+             "eos=%d utterance_samples=%llu utterance_truncated=%d stt=%s confidence=%d text=%s",
+             stateName(d->state), d->listening ? "yes" : "no",
+             listenModeName(d->listening ? d->listen_mode : POKI_LISTEN_NONE), d->listen_result,
+             backend, (unsigned long long)st.frames, (unsigned long long)st.speech_frames,
              (unsigned long long)st.speech_starts, (unsigned long long)st.speech_ends,
              (unsigned long long)st.dropped_bytes, st.eos, (unsigned long long)st.utterance_samples,
              st.utterance_truncated, sttSessionStateName(d->last_stt_state), d->last_confidence,
@@ -496,8 +680,10 @@ static void onListenTimeout(pokiEvLoop *loop, int timer_id, void *user);
 static void finishListening(struct pokiDaemon *d, const char *result) {
     pokiCaptureStats st;
     int rc = POKI_OK;
+    int mode = POKI_LISTEN_NONE;
 
     if (!d->listening) return;
+    mode = d->listen_mode;
     if (d->listen_timer >= 0) {
         rc = pokiEvLoopDelTimer(d->loop, d->listen_timer);
         (void)rc;
@@ -550,20 +736,23 @@ static void finishListening(struct pokiDaemon *d, const char *result) {
         d->capture = NULL;
     }
     d->listening = 0;
+    d->listen_mode = POKI_LISTEN_NONE;
     snprintf(d->listen_result, sizeof(d->listen_result), "%s", result);
     pokiLogInfo("listen",
-                "finished: result=%s frames=%llu speech_frames=%llu speech_starts=%llu "
+                "finished: mode=%s result=%s frames=%llu speech_frames=%llu speech_starts=%llu "
                 "speech_ends=%llu dropped_bytes=%llu eos=%d",
-                result, (unsigned long long)d->last_stats.frames,
+                listenModeName(mode), result, (unsigned long long)d->last_stats.frames,
                 (unsigned long long)d->last_stats.speech_frames,
                 (unsigned long long)d->last_stats.speech_starts,
                 (unsigned long long)d->last_stats.speech_ends,
                 (unsigned long long)d->last_stats.dropped_bytes, d->last_stats.eos);
+    onListenFinished(d, mode, result);
 }
 
-/* Start a capture session for LISTEN_START. Rejects muted/busy states and
- * backend errors with stable error tokens in the reply. */
-static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
+/* Start one capture session. `mode` selects WAKE (no timeout, continuous),
+ * COMMAND (bounded wait for a command after a bare wake word), or PTT. When
+ * `resp` is non-NULL, errors are also written as stable IPC tokens. */
+static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcFrame *resp) {
     pokiCaptureConfig cfg;
     pokiAudioFormat fmt;
     pokiCapture *cap = NULL;
@@ -572,13 +761,15 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
     int rc = POKI_OK;
 
     if (d->listening) {
-        replyError(resp, "busy");
+        if (resp != NULL) replyError(resp, "busy");
         return POKI_EBUSY;
     }
     if (d->state == POKI_STATE_MUTED) {
-        replyError(resp, "muted");
+        if (resp != NULL) replyError(resp, "muted");
         return POKI_ESTATE;
     }
+    if (mode == POKI_LISTEN_WAKE && (d->stt_model[0] == '\0' || !d->wake_enabled))
+        return POKI_ESTATE;
 
     pokiCaptureConfigInit(&cfg);
     cfg.backend = d->audio_backend;
@@ -595,14 +786,14 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
     rc = pokiCaptureCreate(&cfg, &cap);
     if (rc != POKI_OK) {
         pokiLogWarn("listen", "cannot open capture: %s", pokiStrError(rc));
-        replyError(resp, "audio_unavailable");
+        if (resp != NULL) replyError(resp, "audio_unavailable");
         return rc;
     }
     cfd = pokiCaptureFd(cap);
     if (cfd < 0 || pokiEvLoopAddFd(d->loop, cfd, POKI_EV_READ, onCapture, d) != POKI_OK) {
         pokiLogWarn("listen", "cannot register capture eventfd");
         pokiCaptureFree(cap);
-        replyError(resp, "capture_register");
+        if (resp != NULL) replyError(resp, "capture_register");
         return POKI_EIO;
     }
     rc = pokiCaptureStart(cap);
@@ -610,24 +801,27 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
         pokiLogWarn("listen", "cannot start capture: %s", pokiStrError(rc));
         (void)pokiEvLoopDelFd(d->loop, cfd);
         pokiCaptureFree(cap);
-        replyError(resp, "capture_start");
+        if (resp != NULL) replyError(resp, "capture_start");
         return rc;
     }
-    tid = pokiEvLoopAddTimer(d->loop, (uint64_t)d->listen_timeout_ms, onListenTimeout, d);
-    if (tid < 0) {
-        pokiLogWarn("listen", "cannot arm listen timeout");
-        rc = pokiCaptureStop(cap);
-        if (rc != POKI_OK && rc != POKI_ESTATE)
-            pokiLogWarn("listen", "capture stop failed: %s", pokiStrError(rc));
-        (void)pokiEvLoopDelFd(d->loop, cfd);
-        pokiCaptureFree(cap);
-        replyError(resp, "timeout_arm");
-        return POKI_EIO;
+    if (timeout_ms > 0) {
+        tid = pokiEvLoopAddTimer(d->loop, (uint64_t)timeout_ms, onListenTimeout, d);
+        if (tid < 0) {
+            pokiLogWarn("listen", "cannot arm listen timeout");
+            rc = pokiCaptureStop(cap);
+            if (rc != POKI_OK && rc != POKI_ESTATE)
+                pokiLogWarn("listen", "capture stop failed: %s", pokiStrError(rc));
+            (void)pokiEvLoopDelFd(d->loop, cfd);
+            pokiCaptureFree(cap);
+            if (resp != NULL) replyError(resp, "timeout_arm");
+            return POKI_EIO;
+        }
     }
 
     d->capture = cap;
     d->capture_fd = cfd;
     d->listen_timer = tid;
+    d->listen_mode = mode;
     d->listening = 1;
     memset(&d->last_stats, 0, sizeof(d->last_stats));
     d->last_text[0] = '\0';
@@ -636,12 +830,343 @@ static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
         d->stt_model[0] != '\0' ? POKI_STT_SESSION_PENDING : POKI_STT_SESSION_DISABLED;
     snprintf(d->last_backend, sizeof(d->last_backend), "%s", pokiCaptureBackendName(cap));
     snprintf(d->listen_result, sizeof(d->listen_result), "%s", "listening");
-    pokiLogInfo("listen", "started (backend=%s timeout_ms=%d)", d->last_backend,
-                d->listen_timeout_ms);
+    pokiLogInfo("listen", "started (mode=%s backend=%s timeout_ms=%d)", listenModeName(mode),
+                d->last_backend, timeout_ms);
 
-    snprintf(resp->payload, sizeof(resp->payload), "listening");
-    resp->payload_len = (uint32_t)strlen(resp->payload);
+    if (resp != NULL) {
+        snprintf(resp->payload, sizeof(resp->payload), "listening");
+        resp->payload_len = (uint32_t)strlen(resp->payload);
+    }
     return POKI_OK;
+}
+
+/* Start push-to-talk for LISTEN_START. A preempting CLI session cancels an
+ * idle wake capture first; an active command/PTT capture stays busy. */
+static int startListening(struct pokiDaemon *d, pokiIpcFrame *resp) {
+    if (d->listening && d->listen_mode == POKI_LISTEN_WAKE) finishListening(d, "cancelled");
+    return startCapture(d, POKI_LISTEN_PTT, d->listen_timeout_ms, resp);
+}
+
+/* Rearm continuous wake capture when the feature is enabled and the daemon
+ * is not muted or already capturing. Logs failures without crashing. */
+static void maybeStartWake(struct pokiDaemon *d) {
+    int rc = POKI_OK;
+
+    if (!d->running || d->state == POKI_STATE_MUTED || !d->wake_enabled) return;
+    if (d->stt_model[0] == '\0' || d->listening) return;
+    rc = startCapture(d, POKI_LISTEN_WAKE, 0, NULL);
+    if (rc != POKI_OK) pokiLogWarn("wake", "cannot arm wake capture: %s", pokiStrError(rc));
+    else pokiLogInfo("wake", "listening for wake word '%s'", d->wake_word);
+}
+
+/* Append one allowlisted KEY=VALUE from the daemon environment into the
+ * GUI spawn environment block. */
+static void guiAppendEnv(char *storage, char **envp, size_t *count, const char *key) {
+    const char *val = getenv(key);
+    size_t need = 0;
+    int n = 0;
+    char *slot = storage + (*count * POKI_DAEMON_ENV_LEN);
+
+    if (val == NULL || *count >= POKI_DAEMON_ENV_MAX) return;
+    need = strlen(key) + 1u + strlen(val) + 1u;
+    if (need > POKI_DAEMON_ENV_LEN) return;
+    n = snprintf(slot, POKI_DAEMON_ENV_LEN, "%s=%s", key, val);
+    if (n < 0 || (size_t)n >= POKI_DAEMON_ENV_LEN) return;
+    envp[*count] = slot;
+    (*count)++;
+}
+
+/* Return 1 if `path` is an absolute, executable regular file that is not
+ * group/world writable. */
+static int guiPathTrusted(const char *path) {
+    struct stat st;
+
+    if (path == NULL || path[0] != '/') return 0;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode)) return 0;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
+    return access(path, X_OK) == 0;
+}
+
+/* Resolve the GUI binary: configured absolute path, or a fixed-directory
+ * search for "poki-gui" (including the user's ~/.local/bin install). */
+static int resolveGuiBinary(const struct pokiDaemon *d, char *out, size_t out_size) {
+    static const char *const dirs[] = {"/usr/local/bin", "/usr/bin", "/bin",
+                                       NULL /* Terminator. */};
+    const char *home = getenv("HOME");
+    size_t i = 0;
+    int n = 0;
+
+    if (out == NULL || out_size == 0) return POKI_EINVAL;
+    out[0] = '\0';
+    if (d->ui_binary[0] != '\0') {
+        if (!guiPathTrusted(d->ui_binary)) return POKI_EINVAL;
+        snprintf(out, out_size, "%s", d->ui_binary);
+        return POKI_OK;
+    }
+    for (i = 0; dirs[i] != NULL; i++) {
+        n = snprintf(out, out_size, "%s/poki-gui", dirs[i]);
+        if (n < 0 || (size_t)n >= out_size) {
+            out[0] = '\0';
+            continue;
+        }
+        if (guiPathTrusted(out)) return POKI_OK;
+    }
+    if (home != NULL && home[0] == '/') {
+        n = snprintf(out, out_size, "%s/.local/bin/poki-gui", home);
+        if (n >= 0 && (size_t)n < out_size && guiPathTrusted(out)) return POKI_OK;
+    }
+    out[0] = '\0';
+    return POKI_ENOTFOUND;
+}
+
+/* Lazily spawn poki-gui once per visible state when autostart is enabled.
+ * The GUI is a same-user client that polls UI_STATE and keeps a floating
+ * layer-shell card; if it is closed it is respawned on the next response. */
+static void maybeStartGui(struct pokiDaemon *d) {
+    char path[512];
+    char env_storage[POKI_DAEMON_ENV_MAX * POKI_DAEMON_ENV_LEN];
+    char *envp[POKI_DAEMON_ENV_MAX + 1u];
+    char *argv[6];
+    size_t envc = 0;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    sigset_t empty_mask;
+    pid_t pid = -1;
+    int prc = POKI_OK;
+
+    if (!d->ui_autostart || d->gui_pid > 0) return;
+    if (resolveGuiBinary(d, path, sizeof(path)) != POKI_OK) {
+        if (!d->gui_resolve_warned) {
+            pokiLogInfo("gui", "poki-gui not found; responses stay available via `poki ui`");
+            d->gui_resolve_warned = 1;
+        }
+        return;
+    }
+
+    memset(env_storage, 0, sizeof(env_storage));
+    guiAppendEnv(env_storage, envp, &envc, "WAYLAND_DISPLAY");
+    guiAppendEnv(env_storage, envp, &envc, "DISPLAY");
+    guiAppendEnv(env_storage, envp, &envc, "XDG_RUNTIME_DIR");
+    guiAppendEnv(env_storage, envp, &envc, "XDG_SESSION_TYPE");
+    guiAppendEnv(env_storage, envp, &envc, "XDG_CURRENT_DESKTOP");
+    guiAppendEnv(env_storage, envp, &envc, "DBUS_SESSION_BUS_ADDRESS");
+    guiAppendEnv(env_storage, envp, &envc, "HOME");
+    guiAppendEnv(env_storage, envp, &envc, "LANG");
+    guiAppendEnv(env_storage, envp, &envc, "LC_ALL");
+    guiAppendEnv(env_storage, envp, &envc, "XDG_CONFIG_HOME");
+    guiAppendEnv(env_storage, envp, &envc, "XDG_DATA_HOME");
+    guiAppendEnv(env_storage, envp, &envc, "GDK_BACKEND");
+    guiAppendEnv(env_storage, envp, &envc, "PATH");
+    envp[envc] = NULL;
+
+    /* posix_spawn's argv type is char *const[]; the literal flags are never
+     * modified, so cast away const on these borrowed strings. */
+    argv[0] = path;
+    argv[1] = (char *)"--socket";
+    argv[2] = d->socket_path;
+    argv[3] = (char *)"--exit-on-disconnect";
+    argv[4] = NULL;
+    argv[5] = NULL;
+
+    prc = posix_spawn_file_actions_init(&actions);
+    if (prc != 0) return;
+    prc = posix_spawnattr_init(&attr);
+    if (prc != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return;
+    }
+    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        return;
+    }
+    sigemptyset(&empty_mask);
+    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK) != 0 ||
+        posix_spawnattr_setsigmask(&attr, &empty_mask) != 0) {
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        return;
+    }
+    prc = posix_spawn(&pid, path, &actions, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (prc != 0) {
+        pokiLogWarn("gui", "cannot start poki-gui: %s", strerror(prc));
+        return;
+    }
+    d->gui_pid = pid;
+    pokiLogDebug("gui", "started poki-gui pid=%ld", (long)pid);
+}
+
+/* Cancel a pending UI auto-hide timer (if armed). */
+static void cancelUiHide(struct pokiDaemon *d) {
+    if (d->ui_hide_timer >= 0) {
+        (void)pokiEvLoopDelTimer(d->loop, d->ui_hide_timer);
+        d->ui_hide_timer = -1;
+    }
+}
+
+/* One-shot timer callback: clear the card after a reply/error has been shown. */
+static void onUiHide(pokiEvLoop *loop, int timer_id, void *user) {
+    struct pokiDaemon *d = (struct pokiDaemon *)user;
+    (void)loop;
+    (void)timer_id;
+
+    d->ui_hide_timer = -1;
+    daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
+}
+
+/* Publish one sanitized UI snapshot, cancel any pending hide, and arm a hide
+ * timer after replies/errors. Starts the GUI on the first visible state. */
+static void daemonUiSet(struct pokiDaemon *d, int mode, const char *text) {
+    int rc = POKI_OK;
+
+    cancelUiHide(d);
+    rc = pokiUiStateSet(&d->ui, mode, text);
+    if (rc != POKI_OK) pokiLogWarn("ui", "cannot update UI state: %s", pokiStrError(rc));
+    if ((mode == POKI_UI_MODE_REPLY || mode == POKI_UI_MODE_ERROR) && d->ui_hide_ms > 0) {
+        d->ui_hide_timer = pokiEvLoopAddTimer(d->loop, (uint64_t)d->ui_hide_ms, onUiHide, d);
+        if (d->ui_hide_timer < 0) pokiLogWarn("ui", "cannot arm UI hide timer");
+    }
+    if (mode != POKI_UI_MODE_HIDDEN) maybeStartGui(d);
+}
+
+/* Execute one spoken command (already wake-stripped). Deterministic intents
+ * go to pokiActionExecute(); anything else goes to the opt-in LLM path and
+ * its sanitized reply is published to the GUI state. */
+static void processCommand(struct pokiDaemon *d, const char *text) {
+    char clean[POKI_STT_TEXT_MAX];
+    char norm[POKI_STT_TEXT_MAX];
+    char reply[POKI_LLM_REPLY_MAX];
+    pokiIntent intent;
+    int rc = POKI_OK;
+
+    if (text == NULL) return;
+    rc = pokiTextSanitize(text, strlen(text), clean, sizeof(clean), 0);
+    if (rc != POKI_OK && rc != POKI_EFULL) {
+        daemonUiSet(d, POKI_UI_MODE_ERROR, "Testo non valido.");
+        maybeStartWake(d);
+        return;
+    }
+    clean[sizeof(clean) - 1u] = '\0';
+    rc = pokiTextNormalize(clean, norm, sizeof(norm));
+    if (rc != POKI_OK || norm[0] == '\0') {
+        daemonUiSet(d, POKI_UI_MODE_ERROR, "Non ho capito il comando.");
+        maybeStartWake(d);
+        return;
+    }
+    pokiLogDebug("intent", "command text: %s", clean);
+
+    rc = pokiIntentParse(norm, &intent);
+    if (rc == POKI_OK && intent.kind != POKI_INTENT_NONE) {
+        pokiLogInfo("action", "executing %s", pokiIntentName(intent.kind));
+        reply[0] = '\0';
+        rc = pokiActionExecute(&intent, NULL, reply, sizeof(reply));
+        if (rc == POKI_OK) daemonUiSet(d, POKI_UI_MODE_REPLY, reply[0] != '\0' ? reply : "Fatto.");
+        else
+            daemonUiSet(d, POKI_UI_MODE_ERROR,
+                        reply[0] != '\0' ? reply : "Non riesco a eseguire il comando.");
+        maybeStartWake(d);
+        return;
+    }
+
+    if (!d->llm_enabled) {
+        daemonUiSet(d, POKI_UI_MODE_ERROR,
+                    "Comando non riconosciuto. Abilita llm.enabled per le domande libere.");
+        maybeStartWake(d);
+        return;
+    }
+
+    {
+        pokiLlmRequest req;
+        memset(&req, 0, sizeof(req));
+        req.provider = d->llm_provider;
+        req.model = d->llm_model;
+        req.base_url = d->llm_base_url[0] != '\0' ? d->llm_base_url : NULL;
+        req.system_prompt = d->llm_system_prompt[0] != '\0' ? d->llm_system_prompt : NULL;
+        req.prompt = clean;
+        req.max_tokens = d->llm_max_tokens;
+        req.timeout_ms = d->llm_timeout_ms;
+        req.cancel = NULL;
+        daemonUiSet(d, POKI_UI_MODE_THINKING, "Sto pensando...");
+        reply[0] = '\0';
+        rc = pokiLlmComplete(&req, reply, sizeof(reply));
+        if (rc == POKI_OK) {
+            pokiLogInfo("llm", "reply from provider '%s' (%zu bytes)", d->llm_provider,
+                        strlen(reply));
+            daemonUiSet(d, POKI_UI_MODE_REPLY, reply);
+        } else if (rc == POKI_EPERM) {
+            pokiLogWarn("llm", "provider '%s' is not configured", d->llm_provider);
+            daemonUiSet(d, POKI_UI_MODE_ERROR,
+                        "Credenziali LLM mancanti: usa `poki auth set` oppure avvia un servizio "
+                        "locale.");
+        } else if (rc == POKI_ETIMEOUT) {
+            pokiLogWarn("llm", "provider '%s' timed out", d->llm_provider);
+            daemonUiSet(d, POKI_UI_MODE_ERROR, "Il servizio LLM non risponde in tempo.");
+        } else if (rc == POKI_EPARSE) {
+            pokiLogWarn("llm", "provider '%s' returned an invalid reply", d->llm_provider);
+            daemonUiSet(d, POKI_UI_MODE_ERROR, "Risposta LLM non valida.");
+        } else {
+            pokiLogWarn("llm", "provider '%s' request failed: %s", d->llm_provider,
+                        pokiStrError(rc));
+            daemonUiSet(d, POKI_UI_MODE_ERROR, "Errore del servizio LLM.");
+        }
+    }
+    maybeStartWake(d);
+}
+
+/* Continue the wake pipeline after a capture session ends:
+ *   WAKE + wake word + rest  -> process command directly
+ *   WAKE + bare wake word    -> arm bounded COMMAND capture + UI listening
+ *   WAKE + anything else     -> rearm WAKE
+ *   COMMAND + transcript     -> process command, then rearm WAKE
+ *   COMMAND + silent/timeout -> hide UI, rearm WAKE
+ * Cancelled sessions (mute, shutdown, PTT preemption) never rearm. */
+static void onListenFinished(struct pokiDaemon *d, int mode, const char *result) {
+    int cancelled = strcmp(result, "cancelled") == 0;
+
+    if (mode == POKI_LISTEN_PTT || mode == POKI_LISTEN_NONE) return;
+
+    if (mode == POKI_LISTEN_WAKE) {
+        char norm[POKI_STT_TEXT_MAX];
+        char rest[POKI_STT_TEXT_MAX];
+        int matched = 0;
+
+        if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK &&
+            d->last_text[0] != '\0' &&
+            pokiTextNormalize(d->last_text, norm, sizeof(norm)) == POKI_OK) {
+            matched = pokiIntentMatchWake(norm, d->wake_word, rest, sizeof(rest));
+        }
+        if (matched == 1) {
+            pokiLogInfo("wake", "wake word detected");
+            if (rest[0] != '\0') {
+                processCommand(d, rest);
+                return;
+            }
+            daemonUiSet(d, POKI_UI_MODE_LISTENING, "Dimmi pure.");
+            if (!d->running || d->state == POKI_STATE_MUTED) return;
+            if (startCapture(d, POKI_LISTEN_COMMAND, d->wake_command_timeout_ms, NULL) != POKI_OK) {
+                daemonUiSet(d, POKI_UI_MODE_ERROR, "Non riesco ad aprire il microfono.");
+                return;
+            }
+            return;
+        }
+        if (!cancelled) maybeStartWake(d);
+        return;
+    }
+
+    if (mode == POKI_LISTEN_COMMAND) {
+        if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK &&
+            d->last_text[0] != '\0') {
+            processCommand(d, d->last_text);
+            return;
+        }
+        daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
+        if (!cancelled) maybeStartWake(d);
+    }
 }
 
 /* Handle capture eventfd wakeups: drain all ready audio, update VAD, and
@@ -711,11 +1236,13 @@ static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcF
         case POKI_IPC_CMD_MUTE:
             if (d->listening) finishListening(d, "cancelled");
             (void)daemonTransition(d, POKI_EVENT_MUTE);
+            daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
             snprintf(resp->payload, sizeof(resp->payload), "state=%s", stateName(d->state));
             resp->payload_len = (uint32_t)strlen(resp->payload);
             return POKI_OK;
         case POKI_IPC_CMD_UNMUTE:
             (void)daemonTransition(d, POKI_EVENT_UNMUTE);
+            maybeStartWake(d);
             snprintf(resp->payload, sizeof(resp->payload), "state=%s", stateName(d->state));
             resp->payload_len = (uint32_t)strlen(resp->payload);
             return POKI_OK;
@@ -727,6 +1254,13 @@ static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcF
                 snprintf(resp->payload, sizeof(resp->payload), "result=cancelled");
             } else {
                 snprintf(resp->payload, sizeof(resp->payload), "result=%s", d->listen_result);
+            }
+            resp->payload_len = (uint32_t)strlen(resp->payload);
+            return POKI_OK;
+        case POKI_IPC_CMD_UI_STATE:
+            if (pokiUiStateFormat(&d->ui, resp->payload, sizeof(resp->payload)) != POKI_OK) {
+                replyError(resp, "ui_state_unavailable");
+                return POKI_EIO;
             }
             resp->payload_len = (uint32_t)strlen(resp->payload);
             return POKI_OK;
@@ -807,7 +1341,15 @@ static void onSignal(pokiEvLoop *loop, int fd, unsigned events, void *user) {
     } else if (si.ssi_signo == SIGHUP) {
         pokiLogInfo("daemon", "SIGHUP received (reload not implemented yet)");
     } else if (si.ssi_signo == SIGCHLD) {
-        /* reap children in future; for now just acknowledge */
+        for (;;) {
+            int status = 0;
+            pid_t w = waitpid(-1, &status, WNOHANG);
+            if (w <= 0) break;
+            if (w == d->gui_pid) {
+                pokiLogDebug("gui", "poki-gui exited (status=%d)", status);
+                d->gui_pid = 0;
+            }
+        }
     }
 }
 
@@ -830,6 +1372,8 @@ int main(int argc, char **argv) {
     d.listen_fd = -1;
     d.capture_fd = -1;
     d.listen_timer = -1;
+    d.ui_hide_timer = -1;
+    pokiUiStateInit(&d.ui);
     d.state = POKI_STATE_IDLE;
     d.running = 1;
     d.uid = getuid();
@@ -865,8 +1409,20 @@ int main(int argc, char **argv) {
         int rc = pokiConfigLoad(&d.cfg, config_path);
         if (rc != POKI_OK) return 1;
         snprintf(d.config_path, sizeof(d.config_path), "%s", config_path);
+    } else {
+        int rc = loadDefaultConfig(&d);
+        if (rc != POKI_OK && rc != POKI_ENOTFOUND) return 1;
     }
     if (loadListenConfig(&d) != POKI_OK) return 1;
+    if (d.ui_binary[0] != '\0') {
+        char resolved[512];
+        if (resolveGuiBinary(&d, resolved, sizeof(resolved)) != POKI_OK) {
+            fprintf(stderr,
+                    "pokid: invalid config ui.binary (must be an absolute executable file not "
+                    "writable by group/others)\n");
+            return 1;
+        }
+    }
 
     {
         const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -897,6 +1453,7 @@ int main(int argc, char **argv) {
         pokiLogWarn("daemon", "signalfd setup failed; signals may not be handled cleanly");
     }
 
+    maybeStartWake(&d);
     pokiLogInfo("daemon", "pokid %s ready (state=%s socket=%s)", pokiVersion(), stateName(d.state),
                 d.socket_path);
     sdNotifyReady();
@@ -907,6 +1464,8 @@ int main(int argc, char **argv) {
     sdNotifyStopping();
     pokiLogInfo("daemon", "shutting down");
     if (d.listening) finishListening(&d, "cancelled");
+    cancelUiHide(&d);
+    if (d.gui_pid > 0) (void)kill(d.gui_pid, SIGTERM);
 
     pokiSttFree(d.stt);
     if (sfd >= 0) close(sfd);

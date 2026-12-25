@@ -224,6 +224,13 @@ the capture object. The model is loaded lazily on first use and kept for the
 daemon lifetime. A model/load failure is logged at WARN without the transcript
 and reported as `stt=error`.
 
+With `wake.enabled yes` (default), a configured model also arms a continuous
+wake capture after startup and after each command. Each captured utterance is
+transcribed locally; the transcript is matched against `wake.word` (optional
+greeting prefixes and a token boundary). A trailing phrase runs immediately as
+a command; a bare wake word starts a bounded follow-up capture
+(`wake.command_timeout_ms`). `poki listen` remains available for push-to-talk.
+
 `poki listen` status replies extend the existing fields with:
 
 ```text

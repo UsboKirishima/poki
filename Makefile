@@ -16,7 +16,8 @@ MODE ?= release
 WITH_ALSA ?= 0
 WITH_WHISPER ?= 0
 WITH_CURL ?= 0
-BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)$(if $(filter 1,$(WITH_WHISPER)),-whisper,)$(if $(filter 1,$(WITH_CURL)),-curl,)
+WITH_GUI ?= 0
+BUILD_VARIANT := $(if $(filter 1,$(WITH_ALSA)),-alsa,)$(if $(filter 1,$(WITH_WHISPER)),-whisper,)$(if $(filter 1,$(WITH_CURL)),-curl,)$(if $(filter 1,$(WITH_GUI)),-gui,)
 OBJ_DIR := $(BUILD_DIR)/obj/$(MODE)$(BUILD_VARIANT)
 ifeq ($(MODE),release)
 BIN_DIR := $(BUILD_DIR)$(BUILD_VARIANT)
@@ -52,6 +53,14 @@ CURL_LIBS :=
 ifeq ($(WITH_CURL),1)
 CURL_CFLAGS := -DPOKI_WITH_CURL=1 $(shell pkg-config --cflags libcurl 2>/dev/null)
 CURL_LIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
+endif
+# Optional floating GUI: GTK4 + gtk4-layer-shell. Its headers are system
+# headers (-isystem) so our warning set stays focused on poki code.
+GUI_CFLAGS :=
+GUI_LIBS :=
+ifeq ($(WITH_GUI),1)
+GUI_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gtk4 gtk4-layer-shell-0 2>/dev/null))
+GUI_LIBS := $(shell pkg-config --libs gtk4 gtk4-layer-shell-0 2>/dev/null)
 endif
 BASE_CFLAGS := -std=gnu11 $(WARNINGS) -D_GNU_SOURCE -I. -MMD -MP -fvisibility=hidden \
 	$(ALSA_CFLAGS) $(WHISPER_CFLAGS) $(CURL_CFLAGS)
@@ -95,10 +104,16 @@ LIB_SRCS += poki_stt_whisper.c
 endif
 DAEMON_SRC := poki_daemon.c
 CLI_SRC := poki_cli.c
+GUI_SRC := poki_gui.c
 LIB_OBJS := $(LIB_SRCS:%.c=$(OBJ_DIR)/%.o)
 LIB := $(BIN_DIR)/libpoki.a
 DAEMON := $(BIN_DIR)/pokid
 CLI := $(BIN_DIR)/poki
+ifeq ($(WITH_GUI),1)
+GUI := $(BIN_DIR)/poki-gui
+else
+GUI :=
+endif
 TEST_SRCS := poki_test_common.c poki_test_mem.c poki_test_log.c poki_test_vstr.c \
 	poki_test_text.c poki_test_intent.c poki_test_action.c poki_test_llm.c \
 	poki_test_uistate.c poki_test_ring.c poki_test_config.c poki_test_evloop.c poki_test_ui.c poki_test_ipc.c poki_test_state.c \
@@ -109,6 +124,7 @@ TEST_SRCS += poki_test_stt_whisper.c
 endif
 TEST_BINS := $(TEST_SRCS:%.c=$(BIN_DIR)/%)
 LDLIBS := $(ALSA_LIBS) $(WHISPER_LIBS) $(CURL_LIBS) -lm -lpthread
+GUILD_LIBS := $(GUI_LIBS) $(LDLIBS)
 
 .PHONY: all release debug test test-integration asan ubsan tsan format-check lint docs-check clean help dirs _build _test _test-integration _asan _ubsan _tsan
 all: release
@@ -116,7 +132,7 @@ release:
 	@$(MAKE) --no-print-directory MODE=release _build
 debug:
 	@$(MAKE) --no-print-directory MODE=debug _build
-_build: dirs $(LIB) $(DAEMON) $(CLI)
+_build: dirs $(LIB) $(DAEMON) $(CLI) $(GUI)
 dirs:
 	@mkdir -p $(OBJ_DIR) $(BIN_DIR)
 $(OBJ_DIR)/%.o: %.c
@@ -127,6 +143,10 @@ $(DAEMON): $(OBJ_DIR)/poki_daemon.o $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
 $(CLI): $(OBJ_DIR)/poki_cli.o $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
+$(OBJ_DIR)/poki_gui.o: poki_gui.c
+	$(CC) $(CFLAGS) $(GUI_CFLAGS) -c $< -o $@
+$(BIN_DIR)/poki-gui: $(OBJ_DIR)/poki_gui.o $(LIB)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(GUILD_LIBS)
 $(BIN_DIR)/poki_test_%: poki_test_%.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDFLAGS) $(LDLIBS)
 test:
@@ -137,10 +157,10 @@ _test: dirs $(LIB) $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t =="; ./$$t; done
 test-integration:
 	@$(MAKE) --no-print-directory MODE=debug _test-integration
-_test-integration: dirs $(DAEMON) $(CLI)
+_test-integration: dirs $(DAEMON) $(CLI) $(GUI)
 	@echo "== tests/test_flow_ipc.py =="
 	@if command -v python3 >/dev/null 2>&1; then \
-		POKI_BIN_DIR="$(BIN_DIR)" python3 tests/test_flow_ipc.py; \
+		POKI_BIN_DIR="$(BIN_DIR)" POKI_WITH_CURL="$(WITH_CURL)" POKI_WITH_GUI="$(WITH_GUI)" python3 tests/test_flow_ipc.py; \
 	else \
 		echo "python3 not found (skipping integration test)"; \
 	fi
@@ -161,12 +181,12 @@ _tsan: dirs $(LIB) $(TEST_BINS)
 	@echo "TSan tests passed."
 format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
-	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_text.h poki_intent.h poki_action.h poki_llm.h poki_uistate.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; clang-format --dry-run --Werror $$files
+	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(GUI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_text.h poki_intent.h poki_action.h poki_llm.h poki_uistate.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; clang-format --dry-run --Werror $$files
 
 lint:
 	@echo "== lint =="
 	@if command -v cppcheck >/dev/null 2>&1; then \
-		cppcheck --quiet --std=c11 --enable=warning,performance,portability --error-exitcode=1 --suppress=missingIncludeSystem -I. $(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC); \
+		cppcheck --quiet --std=c11 --enable=warning,performance,portability --error-exitcode=1 --suppress=missingIncludeSystem -I. $(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(if $(filter 1,$(WITH_GUI)),$(GUI_SRC),); \
 	else \
 		echo "cppcheck not found (skipping; not installed)"; \
 	fi
@@ -176,5 +196,5 @@ docs-check:
 clean:
 	rm -rf $(BUILD_DIR)
 help:
-	@echo "Targets: release debug test test-integration asan ubsan tsan format-check lint docs-check clean help"
+	@echo "Targets: release debug test test-integration asan ubsan tsan format-check lint docs-check clean help (WITH_ALSA=1 WITH_WHISPER=1 WITH_CURL=1 WITH_GUI=1)"
 -include $(OBJ_DIR)/*.d

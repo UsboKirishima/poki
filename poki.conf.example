@@ -7,7 +7,7 @@
 #   provider <name> <key> <value>
 #   # comments are ignored
 #
-# This file documents keys currently recognized by poki_config.
+# This file documents every key recognized by pokid's config loader.
 
 # log_level controls verbosity: error, warn, info, debug
 log_level info
@@ -111,3 +111,71 @@ stt.language auto
 # (mean token probability for whisper, softmax probability for native) is
 # still reported in LISTEN_STATUS.
 stt.min_confidence 50
+
+# -----------------------------------------------------------------------------
+# Wake word
+# -----------------------------------------------------------------------------
+# wake.enabled arms a continuous local wake-word capture whenever an STT model
+# is configured and the daemon is not muted. Each utterance is transcribed
+# locally; only after the wake word matches does pokid listen for one command
+# or execute a trailing command ("poki che ore sono"). Mute stops capture.
+wake.enabled yes
+
+# wake.word is the word or short phrase that activates a command capture.
+# Matching is case/accent-insensitive with a token boundary.
+wake.word poki
+
+# wake.command_timeout_ms bounds the follow-up capture after a bare wake word
+# (1000..60000; default 10000). Silence or timeout hides the floating card.
+wake.command_timeout_ms 10000
+
+# -----------------------------------------------------------------------------
+# Optional LLM answers (network access is opt-in)
+# -----------------------------------------------------------------------------
+# llm.enabled sends transcripts that match no deterministic action to the
+# configured provider. Off by default: without it, poki never opens a network
+# connection for answers. Compatibility testing of the flag was done with an
+# OpenAI-compatible loopback mock server.
+llm.enabled no
+
+# llm.provider selects a registry provider id or alias:
+# openai, anthropic/claude, gemini, deepseek, xai/grok, local.
+# Credentials come from $XDG_CONFIG_HOME/poki/credentials (0600) or the
+# provider's environment variable; "local" needs no key by default.
+llm.provider local
+
+# llm.model is the provider model id (letters, digits, '.', '_', '-', ':').
+llm.model llama3.2
+
+# llm.base_url optionally overrides the endpoint base. Must be https://, or
+# http:// only to loopback hosts (127.0.0.1, localhost, [::1]); query strings,
+# fragments and userinfo are rejected. Leave empty/unset for the provider
+# default.
+# llm.base_url http://127.0.0.1:11434/v1
+
+# llm.system_prompt optionally replaces the built-in concise assistant prompt.
+# llm.system_prompt Rispondi in modo breve e chiaro.
+
+# llm.max_tokens bounds the answer length (16..4096; default 256).
+llm.max_tokens 256
+
+# llm.timeout_ms bounds the whole HTTP request (1000..60000; default 15000).
+# The call currently runs synchronously on the main loop; a worker thread is
+# planned before heavier engines or parallel sessions are needed.
+llm.timeout_ms 15000
+
+# -----------------------------------------------------------------------------
+# Floating GUI card
+# -----------------------------------------------------------------------------
+# ui.hide_ms hides a reply or error card after this many milliseconds
+# (0..60000; 0 keeps it visible until the next wake word; default 8000).
+ui.hide_ms 8000
+
+# ui.autostart launches poki-gui lazily on the first visible state. The GUI
+# polls POKI_IPC_CMD_UI_STATE over the same 0600 Unix socket, saves nothing,
+# and exits when it is closed or the daemon disappears.
+ui.autostart yes
+
+# ui.binary is an optional absolute path to the poki-gui executable. When
+# empty, pokid searches /usr/local/bin, /usr/bin, /bin, and ~/.local/bin.
+# ui.binary /home/user/.local/bin/poki-gui

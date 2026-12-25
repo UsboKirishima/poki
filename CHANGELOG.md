@@ -45,6 +45,19 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `Makefile` supports `WITH_WHISPER=1` with isolated build/object directories and static Whisper/GGML/C++ runtime linking; `poki_test_stt_whisper.c` covers malformed/missing/symlinked/oversized models and allocation failures; `tests/test_flow_ipc.py` covers `auto` fallback, `stt.language`, and invalid-language rejection.
   - Docs updated: `docs/STT.md` (Whisper setup, pinned hashes, safety/behavior), `README.md`, and `poki.conf.example`.
 
+- Wake-word, deterministic action, opt-in LLM, and UI pipeline:
+  - `poki_text`: UTF-8 validation, locale-independent normalization, and single-line sanitization.
+  - `poki_intent`: wake-word matching (greeting prefixes, token boundary) and Italian/English deterministic commands for volume, mute, media transport, time, and date with typed bounded arguments.
+  - `poki_action`: allowlisted helper resolution and argv-only `posix_spawn` execution with scrubbed environment, `/dev/null` stdio, dry-run/spawn hooks, and no shell.
+  - `poki_llm`: OpenAI-compatible/Anthropic/Gemini request builders, strict bounded JSON response parser, optional libcurl transport (`WITH_CURL=1`) with TLS, no redirects, timeouts, response cap, credential clearing, and cancellation flag.
+  - `poki_uistate` and `POKI_IPC_CMD_UI_STATE`: sanitized daemon-to-GUI snapshot/format/parse protocol; `poki ui` and `poki --json ui`.
+  - `pokid` wake pipeline: starts local capture when an STT model is configured, executes trailing commands, arms bounded command capture after a bare wake word, publishes UI states, auto-hides replies/errors, and lazily spawns `poki-gui` with a scrubbed environment.
+  - `poki.conf.example` and `make docs-check` document and validate `wake.*`, `llm.*`, and `ui.*`; enabling `llm.enabled` without `WITH_CURL=1` fails startup clearly. Without `--config`, `pokid` now searches `$XDG_CONFIG_HOME/poki/poki.conf` (fallback `~/.config/poki/poki.conf`) and `/etc/poki/poki.conf`.
+  - `tests/test_flow_ipc.py` covers wake/action/UI flow, unmatched speech without LLM, mock local LLM via `WITH_CURL=1`, default config lookup, and invalid config rejection.
+- Floating GUI card:
+  - `poki_gui.c`: optional GTK4 + `gtk4-layer-shell` (`WITH_GUI=1`) transparent rounded card anchored bottom-right as an overlay, with fallback window, status dot/spinner, error styling, line cap, `--socket`, `--exit-on-disconnect`, `--help`, and `--version`. It polls sanitized UI state over the local socket, survives transient daemon busy periods, and exits when a connected daemon disappears.
+  - `Makefile` builds `poki-gui` only with `WITH_GUI=1` in isolated `-gui` output directories, uses `-isystem` for GTK headers, and passes GUI/curl flags to integration tests.
+
 ### Fixed
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.
 - Removed redundant header length write and stale `(void)uid` in `poki_ipc.c` and aligned `poki_ipc.h` header diagram with the 8-byte wire format.
