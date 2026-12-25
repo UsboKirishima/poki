@@ -198,12 +198,26 @@ static int parseVolumeValue(const char *s, int *value_out) {
  * Wake word
  * ==========================================================================*/
 
+/* Equivalent spellings of the default wake word "poki" that local STT engines
+ * commonly produce. Whisper tiny writes an Italian pronunciation of "poki" as
+ * "pochi"/"pocchi", sometimes voices the initial P as B ("boki", "bochi"), and
+ * drops or alters the final vowel in English phrasing ("pokey", "poky",
+ * "poke"); accent folding turns "Pocí" into "poci". Matching still requires a
+ * whole first token, so ordinary words cannot match as a prefix. If the
+ * configured wake word normalizes to any member of this group, all members are
+ * accepted. The list ends with NULL. */
+static const char *const poki_wake_variants[] = {
+    "poki",   "pokey", "poky", "poke",  "pochi",
+    "pocchi", "poci",  "boki", "bochi", NULL /* Terminator. */
+};
+
 int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *rest_out,
                         size_t rest_size) {
     char norm_wake[64];
     const char *p = normalized;
     size_t wlen = 0;
     int rc = POKI_OK;
+    int poki_variant = 0;
     static const char *const greetings[] = {"hey ", "ok ", "okay ", NULL /* Terminator. */};
     size_t i = 0;
 
@@ -214,6 +228,7 @@ int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *res
     if (rc != POKI_OK) return rc == POKI_EFULL ? POKI_EINVAL : rc;
     wlen = strlen(norm_wake);
     if (wlen == 0) return POKI_EINVAL;
+    poki_variant = phraseMatches(norm_wake, poki_wake_variants);
 
     for (i = 0; greetings[i] != NULL; i++) {
         size_t glen = strlen(greetings[i]);
@@ -222,9 +237,22 @@ int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *res
             break;
         }
     }
-    if (strncmp(p, norm_wake, wlen) != 0) return 0;
-    p += wlen;
-    if (*p != '\0' && *p != ' ') return 0;
+    if (poki_variant) {
+        char token[64];
+        size_t tlen = 0;
+
+        while (p[tlen] != '\0' && p[tlen] != ' ')
+            tlen++;
+        if (tlen == 0 || tlen >= sizeof(token)) return 0;
+        memcpy(token, p, tlen);
+        token[tlen] = '\0';
+        if (!phraseMatches(token, poki_wake_variants)) return 0;
+        p += tlen;
+    } else {
+        if (strncmp(p, norm_wake, wlen) != 0) return 0;
+        p += wlen;
+        if (*p != '\0' && *p != ' ') return 0;
+    }
     while (*p == ' ')
         p++;
     if (strlen(p) >= rest_size) return POKI_EFULL;

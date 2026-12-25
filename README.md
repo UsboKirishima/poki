@@ -62,8 +62,9 @@ The foundation is in place, but poki is not yet a complete voice assistant.
     `whisper.cpp` GGML model.
 - Wake-word activation: with an STT model configured, `pokid` keeps a local
   capture armed (unless muted). A transcript that starts with the configured
-  wake word (`poki` by default) either executes any trailing command or opens a
-  bounded follow-up command capture.
+  wake word (`poki` by default, with common local-STT spellings such as `pochi`,
+  `pokey`, or `boki` accepted as the first token) either executes any trailing
+  command or opens a bounded follow-up command capture.
 - Deterministic Italian/English intent matching for volume, mute, media
   transport, time, and date. Actions run allowlisted helpers with an argv
   array, scrubbed environment, and no shell.

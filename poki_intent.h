@@ -55,7 +55,10 @@ typedef struct pokiIntent {
  * Optional greeting prefixes "hey ", "ok ", and "okay " are accepted before
  * the wake word. The wake word itself is normalized internally, so config
  * values with punctuation or case still work. Matching requires a token
- * boundary: "pokibook" does not match wake word "poki".
+ * boundary: "pokibook" does not match wake word "poki". When the configured
+ * wake word is the default "poki" (or a common STT spelling of it), equivalent
+ * first tokens such as "pochi", "pokey", "poky", "boki", or "bochi" are
+ * accepted so local STT spelling variance does not disable activation.
  *
  * Arguments:  normalized is lowercase ASCII from pokiTextNormalize();
  *             wake_word is the configured wake word (may contain UTF-8);

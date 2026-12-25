@@ -122,7 +122,9 @@ stt.min_confidence 50
 wake.enabled yes
 
 # wake.word is the word or short phrase that activates a command capture.
-# Matching is case/accent-insensitive with a token boundary.
+# Matching is case/accent-insensitive with a token boundary. For the default
+# "poki", common STT spelling variants (pochi, pocchi, pokey, poky, poke, poci,
+# boki, bochi) match as the whole first token to absorb local-model variance.
 wake.word poki
 
 # wake.command_timeout_ms bounds the follow-up capture after a bare wake word

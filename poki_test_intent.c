@@ -17,6 +17,28 @@ static int test_wake_basic(void) {
     ASSERT_STR_EQ(rest, "");
     ASSERT_EQ(pokiIntentMatchWake("ok poki volume su", "poki", rest, sizeof(rest)), 1);
     ASSERT_STR_EQ(rest, "volume su");
+
+    /* Common local-STT spellings of the default wake word are equivalent. */
+    ASSERT_EQ(pokiIntentMatchWake("pochi che ore sono", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "che ore sono");
+    ASSERT_EQ(pokiIntentMatchWake("pocchi dimmi una curiosita", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "dimmi una curiosita");
+    ASSERT_EQ(pokiIntentMatchWake("pokey tell me something", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "tell me something");
+    ASSERT_EQ(pokiIntentMatchWake("poky", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("poke what time is it", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "what time is it");
+    ASSERT_EQ(pokiIntentMatchWake("poci", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("boki che ore sono", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "che ore sono");
+    ASSERT_EQ(pokiIntentMatchWake("bochi", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("pochi", "pochi", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("poki", "pochi", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "");
     return 0;
 }
 
@@ -25,7 +47,12 @@ static int test_wake_no_match_and_errors(void) {
 
     ASSERT_EQ(pokiIntentMatchWake("pokibook", "poki", rest, sizeof(rest)), 0);
     ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("pokibook", "pokey", rest, sizeof(rest)), 0);
+    ASSERT_STR_EQ(rest, "");
+    ASSERT_EQ(pokiIntentMatchWake("poco fa", "poki", rest, sizeof(rest)), 0);
+    ASSERT_STR_EQ(rest, "");
     ASSERT_EQ(pokiIntentMatchWake("ciao poki", "poki", rest, sizeof(rest)), 0);
+    ASSERT_EQ(pokiIntentMatchWake("ciao poki", "pochi", rest, sizeof(rest)), 0);
     ASSERT_EQ(pokiIntentMatchWake("", "poki", rest, sizeof(rest)), 0);
     ASSERT_EQ(pokiIntentMatchWake("poki", "", rest, sizeof(rest)), POKI_EINVAL);
     ASSERT_EQ(pokiIntentMatchWake(NULL, "poki", rest, sizeof(rest)), POKI_EINVAL);

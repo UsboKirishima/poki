@@ -227,9 +227,12 @@ and reported as `stt=error`.
 With `wake.enabled yes` (default), a configured model also arms a continuous
 wake capture after startup and after each command. Each captured utterance is
 transcribed locally; the transcript is matched against `wake.word` (optional
-greeting prefixes and a token boundary). A trailing phrase runs immediately as
-a command; a bare wake word starts a bounded follow-up capture
-(`wake.command_timeout_ms`). `poki listen` remains available for push-to-talk.
+greeting prefixes and a token boundary). For the default `poki`, common Whisper
+spellings such as `pochi`, `pokey`, `boki`, and `bochi` are accepted as the
+whole first token so local pronunciation variance does not disable activation.
+A trailing phrase runs immediately as a command; a bare wake word starts a
+bounded follow-up capture (`wake.command_timeout_ms`). `poki listen` remains
+available for push-to-talk.
 
 `poki listen` status replies extend the existing fields with:
 

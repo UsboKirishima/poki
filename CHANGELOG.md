@@ -59,6 +59,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
   - `Makefile` builds `poki-gui` only with `WITH_GUI=1` in isolated `-gui` output directories, uses `-isystem` for GTK headers, and passes GUI/curl flags to integration tests.
 
 ### Fixed
+- Wake-word matching now accepts common local-STT spellings of the default `poki` wake word (`pochi`, `pocchi`, `pokey`, `poky`, `poke`, `poci`, `boki`, `bochi`) as a whole first token, so Whisper tiny transcription variance does not silently prevent activation. Covered by unit tests and documented in `poki.conf.example`, `README.md` and `docs/STT.md`.
 - Resolved `-Werror` warnings under GCC and Clang (`poki_evloop.c`, `poki_ui.c`, `poki_cli.c`, `poki_log.h`, `poki_test_ring.c`) and a `cppcheck` preprocessor error in `poki_mem.c`.
 - Removed redundant header length write and stale `(void)uid` in `poki_ipc.c` and aligned `poki_ipc.h` header diagram with the 8-byte wire format.
 - Isolated object and binary directories per build mode (`build/obj/<mode>`, `build/<mode>/`) so sanitizer runs never reuse release objects; integration tests now honor `POKI_BIN_DIR`.
