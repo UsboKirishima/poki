@@ -1,3 +1,9 @@
+<div align="center">
+
+![poki_logo](https://i.ibb.co/YKFcb7z/1798151652262.jpg)
+    
+</div>
+
 # poki
 
 An offline voice interface for Linux, written in C.
