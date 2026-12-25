@@ -4,10 +4,10 @@
 *.d
 *.so
 *.dylib
-/build/
-/build-alsa/
-/build-whisper/
+/build*/
 /poki_fuzz_*
+__pycache__/
+*.pyc
 *.gcda
 *.gcno
 *.gcov
