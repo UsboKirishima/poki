@@ -183,10 +183,12 @@ format-check:
 	@command -v clang-format >/dev/null 2>&1 || { echo "clang-format not found"; exit 1; }
 	@files='$(LIB_SRCS) poki_audio_alsa.c poki_stt_whisper.c $(DAEMON_SRC) $(CLI_SRC) $(GUI_SRC) $(TEST_SRCS) poki_test_stt_whisper.c poki_common.h poki_mem.h poki_log.h poki_vstr.h poki_text.h poki_intent.h poki_action.h poki_llm.h poki_uistate.h poki_ring.h poki_config.h poki_evloop.h poki_ui.h poki_ipc.h poki_state.h poki_auth.h poki_provider.h poki_stt.h poki_stt_internal.h poki_audio.h poki_audio_internal.h poki_pcm.h poki_vad.h poki_capture.h poki_test.h'; clang-format --dry-run --Werror $$files
 
+# Cppcheck cannot expand GTK's function-like GTK_CHECK_VERSION() macro in
+# poki_gui.c, so when linting the GUI source we pin it to the fallback branch.
 lint:
 	@echo "== lint =="
 	@if command -v cppcheck >/dev/null 2>&1; then \
-		cppcheck --quiet --std=c11 --enable=warning,performance,portability --error-exitcode=1 --suppress=missingIncludeSystem -I. $(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(if $(filter 1,$(WITH_GUI)),$(GUI_SRC),); \
+		cppcheck --quiet --std=c11 --enable=warning,performance,portability --error-exitcode=1 --suppress=missingIncludeSystem -I. $(LIB_SRCS) $(DAEMON_SRC) $(CLI_SRC) $(if $(filter 1,$(WITH_GUI)),-D'GTK_CHECK_VERSION(a,b,c)=0' $(GUI_SRC),); \
 	else \
 		echo "cppcheck not found (skipping; not installed)"; \
 	fi
