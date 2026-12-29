@@ -162,8 +162,16 @@ falls back to `native` if the model is not a GGML Whisper file. An explicit
   such as `en`, `it`, `de`. A fixed language skips auto-detection. `auto`
   means Whisper detects the language for multilingual models. Single-language
   `.en` models accept only `auto` or `en`.
-- Digital silence (all-zero PCM) returns an empty transcript with confidence
-  `0` without invoking Whisper, preventing silence hallucinations.
+- Utterances below `-52 dBFS` RMS (including digital silence) return an empty
+  transcript with confidence `0` without invoking Whisper, preventing
+  hallucinations on room hiss and quiet tails. Punctuation-only output is also
+  discarded.
+- When `stt.language` is fixed to `it` or `en`, Whisper receives a static
+  vocabulary prompt built from the deterministic command phrases. This biases
+  token probabilities toward the assistant's grammar (for example `Poki` and
+  `Che ore sono?` instead of `Boki` and `Chiore sono`) without any network
+  access or constrained decoding. `auto` uses no prompt so language detection
+  stays unbiased.
 - Confidence is the mean probability of non-special text tokens, rounded to
   `0..100`. Below `stt.min_confidence`, `text` is empty while the raw
   confidence is still reported.

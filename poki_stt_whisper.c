@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -54,6 +55,27 @@
 /* Upper bound on a model file. Small quantized models are 30..200 MiB; this
  * leaves room for medium q5 (about 540 MiB) while bounding hostile files. */
 #define POKI_STT_WHISPER_MODEL_MAX_BYTES (1024u * 1024u * 1024u)
+
+/* Minimum RMS level of an utterance, in dBFS, before Whisper is invoked.
+ * VAD can trigger on a soft syllable or room hiss; feeding near-silence to a
+ * tiny model produces confident hallucinations ("Poki" heard in static).
+ * Spoken commands are typically -35 dBFS or louder, so -52 dBFS rejects
+ * sub-threshold hiss without rejecting quiet speech. */
+#define POKI_STT_WHISPER_MIN_RMS_DB -52
+
+/* Whisper's `initial_prompt` is static vocabulary conditioning, not a command
+ * interpreter: it only biases token probabilities toward the words in the
+ * deterministic phrase tables, which sharply improves tiny-model accuracy on
+ * short Italian/English commands. It is used only when stt.language is fixed,
+ * so "auto" never biases language detection. Each string ends with a period
+ * so the decoder treats it as completed context. */
+#define POKI_STT_WHISPER_PROMPT_IT                                                                 \
+    "Poki. Che ore sono? Che giorno e oggi? Alza il volume. Abbassa il volume. "                   \
+    "Volume al 50. Metti il muto. Togli il muto. Metti in pausa. Metti play. "                     \
+    "Traccia successiva. Traccia precedente."
+#define POKI_STT_WHISPER_PROMPT_EN                                                                 \
+    "Poki. What time is it? What date is it? Volume up. Volume down. "                             \
+    "Set the volume to 50. Mute. Unmute. Pause. Play. Next track. Previous track."
 
 /* whisper_context and fixed float conversion buffer. Audio scratch is sized
  * once here; whisper_full() itself allocates its working buffers internally,
@@ -360,6 +382,33 @@ static int whisperConfidence(struct whisper_context *ctx) {
     return conf;
 }
 
+/* Return 1 when `text` contains at least one Unicode letter or digit. Tiny
+ * models occasionally emit punctuation-only hallucinations ("...", ",,")
+ * on noise; such text must be treated as no transcript rather than a command
+ * or an LLM question. Only ASCII letters/digits are required here because
+ * every deterministic pattern and every supported language uses alphabetic
+ * words, and non-ASCII scripts are still accepted by the >= 0x80 check. */
+static int whisperHasWord(const char *text) {
+    const unsigned char *s = (const unsigned char *)text;
+    size_t i = 0;
+
+    if (s == NULL) return 0;
+    for (i = 0; s[i] != '\0'; i++) {
+        if ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+            (s[i] >= '0' && s[i] <= '9') || s[i] >= 0x80u)
+            return 1;
+    }
+    return 0;
+}
+
+/* Return the static vocabulary prompt for a fixed language, or NULL when the
+ * language is "auto" (so auto-detection is not biased toward one language). */
+static const char *whisperPromptForLanguage(const char *language) {
+    if (strcmp(language, "it") == 0) return POKI_STT_WHISPER_PROMPT_IT;
+    if (strcmp(language, "en") == 0) return POKI_STT_WHISPER_PROMPT_EN;
+    return NULL;
+}
+
 /* =============================================================================
  * Engine vtable implementation
  * ==========================================================================*/
@@ -439,7 +488,8 @@ static int whisperTranscribe(pokiStt *stt, const int16_t *pcm, size_t sample_cou
     int conf = 0;
     int trc = POKI_OK;
     size_t i = 0;
-    int all_zero = 1;
+    double energy = 0.0;
+    double rms_db = 0.0;
 
     if (stt == NULL || stt->impl == NULL || pcm == NULL || sample_count == 0 ||
         sample_count > POKI_STT_MAX_SAMPLES || text_out == NULL || text_size == 0)
@@ -448,15 +498,21 @@ static int whisperTranscribe(pokiStt *stt, const int16_t *pcm, size_t sample_cou
     text_out[0] = '\0';
     w = (sttWhisper *)stt->impl;
 
+    /* Convert once and measure RMS in the same pass. Silence or sub-threshold
+     * hiss never reaches Whisper: a tiny model otherwise hallucinates words
+     * (including false wake words) out of noise. */
     for (i = 0; i < sample_count; i++) {
-        if (pcm[i] != 0) {
-            all_zero = 0;
-            break;
-        }
+        float s = (float)pcm[i] * (1.0f / 32768.0f);
+        w->samples[i] = s;
+        energy += (double)s * (double)s;
     }
-    if (all_zero) return POKI_OK; /* Never let Whisper hallucinate on silence. */
-    for (i = 0; i < sample_count; i++)
-        w->samples[i] = (float)pcm[i] * (1.0f / 32768.0f);
+    energy /= (double)sample_count;
+    if (energy > 0.0) {
+        rms_db = 10.0 * log10(energy);
+        if (rms_db < (double)POKI_STT_WHISPER_MIN_RMS_DB) return POKI_OK;
+    } else {
+        return POKI_OK; /* Digital silence. */
+    }
 
     params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.print_special = false;
@@ -469,6 +525,7 @@ static int whisperTranscribe(pokiStt *stt, const int16_t *pcm, size_t sample_cou
     params.single_segment = true;
     params.detect_language = false;
     params.language = w->multilingual ? stt->cfg.language : "en";
+    params.initial_prompt = w->multilingual ? whisperPromptForLanguage(stt->cfg.language) : NULL;
 
     trc = whisper_full(w->ctx, params, w->samples, (int)sample_count);
     if (trc != 0) return POKI_EIO;
@@ -481,6 +538,10 @@ static int whisperTranscribe(pokiStt *stt, const int16_t *pcm, size_t sample_cou
     if (trc != POKI_OK) {
         text_out[0] = '\0';
         return trc;
+    }
+    if (!whisperHasWord(text_out)) {
+        text_out[0] = '\0';
+        if (confidence != NULL) *confidence = 0;
     }
     return POKI_OK;
 }
