@@ -57,6 +57,10 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - Floating GUI card:
   - `poki_gui.c`: optional GTK4 + `gtk4-layer-shell` (`WITH_GUI=1`) transparent rounded card anchored bottom-right as an overlay, with fallback window, status dot/spinner, error styling, line cap, `--socket`, `--exit-on-disconnect`, `--help`, and `--version`. It polls sanitized UI state over the local socket, survives transient daemon busy periods, and exits when a connected daemon disappears.
   - `Makefile` builds `poki-gui` only with `WITH_GUI=1` in isolated `-gui` output directories, uses `-isystem` for GTK headers, and passes GUI/curl flags to integration tests.
+- Bounded worker thread:
+  - `poki_worker`: one dedicated thread with a 4-slot lock-free queue and two `eventfd`s moves STT model loading/inference and opt-in LLM HTTP requests off the main epoll loop; stale results from cancelled sessions are discarded by job id. `poki_test_worker.c` covers validation, queue bounds, eventfd wakeups, LLM status propagation, and leak-free shutdown.
+  - `poki_log` and `poki_mem` use atomic level and live-allocation counters for TSan-clean concurrent logging/allocation.
+  - `README.md` and `docs/STT.md` updated to describe the worker and the remaining main-loop action helper waits.
 
 ### Fixed
 - Wake-word matching now accepts common local-STT spellings of the default `poki` wake word (`pochi`, `pocchi`, `pokey`, `poky`, `poke`, `poci`, `boki`, `bochi`) as a whole first token, so Whisper tiny transcription variance does not silently prevent activation. Covered by unit tests and documented in `poki.conf.example`, `README.md` and `docs/STT.md`.

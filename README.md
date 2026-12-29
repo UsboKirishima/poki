@@ -55,9 +55,9 @@ The foundation is in place, but poki is not yet a complete voice assistant.
 
 **Working today**
 
-- `pokid`, a single-threaded event-loop daemon, and `poki`, a local
-  command-line client. They communicate over a Unix socket in
-  `$XDG_RUNTIME_DIR/poki/`.
+- `pokid`, an event-loop daemon with a bounded worker thread for heavy jobs,
+  and `poki`, a local command-line client. They communicate over a Unix socket
+  in `$XDG_RUNTIME_DIR/poki/`.
 - Push-to-talk capture through `poki listen`: a configurable capture backend,
   16 kHz mono audio conversion, energy-based voice activity detection, and
   utterance collection.
@@ -84,6 +84,9 @@ The foundation is in place, but poki is not yet a complete voice assistant.
 - A configuration file loader with default XDG config search, runtime state
   handling (`IDLE`/`MUTED`), local credentials storage, and JSON output for the
   CLI.
+- A bounded single-worker thread (`pokiWorker`) for STT model loading and
+  inference and opt-in LLM requests, so model loads or slow providers do not
+  block IPC, timers, capture draining, or the GUI.
 - An optional ALSA capture backend. The default build depends only on a C11
   compiler, libc, and `make`.
 
@@ -93,8 +96,8 @@ The foundation is in place, but poki is not yet a complete voice assistant.
 - Broader action coverage (brightness, application launch, timers, power
   management) and spoken confirmation for high-risk actions.
 - An installer, distribution packages, and man pages.
-- A background worker for heavy speech recognition, LLM HTTP requests, and
-  action helpers. Those currently run on the daemon's main loop.
+- Moving action helper waits onto the worker; `pokiWorker` currently covers
+  STT and LLM requests only.
 
 ## Quick start
 
@@ -346,14 +349,15 @@ capture backend -> single-producer/single-consumer ring -> PCM conversion
 
 The audio callback only copies frames into the ring. It does not allocate,
 lock, log, or call into an engine. The daemon owns configuration, IPC, timers,
-and state transitions on a single event loop. Model loading is lazy, so an
-idle daemon does not pay for a model it has not needed. The GUI is a separate
-stateless client that polls the sanitized state snapshot over the same `0600`
-socket; it is spawned lazily by `pokid` when `ui.autostart yes`.
+and state transitions on a single event loop; a bounded worker thread handles
+blocking STT inference and opt-in LLM requests and notifies the loop through an
+`eventfd`. Model loading is lazy, so an idle daemon does not pay for a model it
+has not needed. The GUI is a separate stateless client that polls the sanitized
+state snapshot over the same `0600` socket; it is spawned lazily by `pokid`
+when `ui.autostart yes`.
 
-Speech-to-text, optional LLM requests, and action helper waits still execute on
-the main loop; moving them to workers is planned. `docs/STT.md` describes the
-speech engines in detail.
+Action helper waits still execute on the main loop; moving them to the worker
+is planned. `docs/STT.md` describes the speech engines in detail.
 
 ## Security and privacy
 
@@ -383,11 +387,9 @@ See `SECURITY.md` for the reporting process and the full threat model.
 
 Performance claims will only be published with measurements. The intended
 budget is modest: negligible idle CPU, low memory use without a loaded model,
-and a short path from the end of speech to a transcription result. The present
-implementation runs speech recognition, LLM HTTP requests, and action helper
-waits on the main loop, so a loaded Whisper model or slow provider can pause
-IPC while it works. Moving blocking work to worker threads is a priority
-before performance figures are documented.
+and a short path from the end of speech to a transcription result. Speech
+recognition and LLM HTTP requests run on the worker thread, so they no longer
+stall IPC or the GUI; action helper waits still run on the main loop.
 
 ## Testing and development
 

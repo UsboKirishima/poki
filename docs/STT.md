@@ -185,8 +185,8 @@ falls back to `native` if the model is not a GGML Whisper file. An explicit
 - The optional build links static `libwhisper.a`, `libggml*.a`, and the C++
   runtime (`-lstdc++ -ldl`). It uses CPU inference (`use_gpu = false`).
 - `whisper_full()` allocates its internal decoding buffers during
-  transcription. Like the native engine, Whisper currently runs on the daemon
-  main loop; moving heavy inference to a worker thread is Planned.
+  transcription. Like the native engine, Whisper runs on the daemon's worker
+  thread (`pokiWorker`), never on the audio callback or the main event loop.
 
 ## API summary
 
@@ -210,9 +210,10 @@ Public API in `poki_stt.h`:
 - `pokiSttEngineName(stt)` — active engine id or `"none"`.
 - `pokiSttFree(stt)` — safe on `NULL`.
 
-`pokiSttTranscribe()` is not real-time safe; it belongs on the main/worker
-thread, never in the audio callback. The daemon currently runs it on the main
-loop after VAD ends the utterance.
+`pokiSttTranscribe()` is not real-time safe; it belongs on the worker thread,
+never in the audio callback or the main event loop. The daemon copies the
+utterance and queues it to `pokiWorker` after VAD ends the utterance, then
+applies the transcript on the main thread.
 
 ## Daemon and CLI integration
 
@@ -289,8 +290,6 @@ rather than guessed.
 
 ## Planned extensions
 
-- Worker thread for heavy STT inference so Whisper never blocks the main
-  event loop.
 - Streaming/sequence models for lower-latency dictation.
 - Config-time model checksum pinning and `poki doctor` model checks.
 - Additional engines registered through the same vtable.

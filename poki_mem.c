@@ -15,6 +15,7 @@
 
 #include "poki_mem.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,8 +33,9 @@
 static int g_fail_after = -1;
 
 /* live_count tracks currently live allocations for leak assertions in tests.
- * It is updated only by this module. */
-static size_t g_live_count = 0;
+ * It is atomic because the daemon's worker thread also allocates through this
+ * wrapper while tests or the main thread may read the counter. */
+static _Atomic size_t g_live_count = 0;
 
 /* Check whether fault injection should fail the current allocation attempt.
  *
@@ -68,7 +70,7 @@ void *pokiMalloc(size_t size) {
     if (size == 0) return NULL;
     if (memShouldFail()) return NULL;
     ptr = malloc(size);
-    if (ptr != NULL) g_live_count++;
+    if (ptr != NULL) atomic_fetch_add_explicit(&g_live_count, 1, memory_order_relaxed);
     return ptr;
 }
 
@@ -89,7 +91,7 @@ void *pokiCalloc(size_t count, size_t size) {
     if (pokiMulSize(count, size, &total) != POKI_OK) return NULL;
     if (memShouldFail()) return NULL;
     ptr = calloc(count, size);
-    if (ptr != NULL) g_live_count++;
+    if (ptr != NULL) atomic_fetch_add_explicit(&g_live_count, 1, memory_order_relaxed);
     return ptr;
 }
 
@@ -114,7 +116,7 @@ void *pokiRealloc(void *ptr, size_t size) {
     next = realloc(ptr, size);
     if (next != NULL) {
         /* Only count as a new live allocation when realloc created one. */
-        if (ptr == NULL) g_live_count++;
+        if (ptr == NULL) atomic_fetch_add_explicit(&g_live_count, 1, memory_order_relaxed);
     }
     return next;
 }
@@ -126,7 +128,8 @@ void *pokiRealloc(void *ptr, size_t size) {
  *             long-lived pointers to NULL after freeing. */
 void pokiFree(void *ptr) {
     if (ptr == NULL) return;
-    if (g_live_count > 0) g_live_count--;
+    if (atomic_load_explicit(&g_live_count, memory_order_relaxed) > 0)
+        atomic_fetch_sub_explicit(&g_live_count, 1, memory_order_relaxed);
     free(ptr);
 }
 
@@ -252,5 +255,5 @@ void pokiMemFailReset(void) {
  * Returns:    current g_live_count.
  * Threading:  not thread-safe; test code only. */
 size_t pokiMemLiveCount(void) {
-    return g_live_count;
+    return atomic_load_explicit(&g_live_count, memory_order_relaxed);
 }

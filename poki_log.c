@@ -12,6 +12,7 @@
 #include "poki_log.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -20,9 +21,10 @@
  * Logger state
  * ==========================================================================*/
 
-/* g_log_level is the minimum level emitted. Owned by the main thread during
- * startup/config reloads; values stay within [POKI_LOG_ERROR, POKI_LOG_DEBUG]. */
-static int g_log_level = POKI_LOG_INFO;
+/* g_log_level is the minimum level emitted. Written by the main thread during
+ * startup/config reloads; read by the main and worker threads. Atomic for TSan
+ * cleanliness; values stay within [POKI_LOG_ERROR, POKI_LOG_DEBUG]. */
+static _Atomic int g_log_level = POKI_LOG_INFO;
 
 /* g_log_fp is the destination stream. NULL means default to stderr via logFile().
  * Caller retains ownership of any FILE* installed via pokiLogSetFile(). */
@@ -58,12 +60,12 @@ static FILE *logFile(void) {
 void pokiLogSetLevel(int level) {
     if (level < POKI_LOG_ERROR) level = POKI_LOG_ERROR;
     if (level > POKI_LOG_DEBUG) level = POKI_LOG_DEBUG;
-    g_log_level = level;
+    atomic_store_explicit(&g_log_level, level, memory_order_relaxed);
 }
 
 /* Return the current minimum log level threshold (POKI_LOG_*). */
 int pokiLogGetLevel(void) {
-    return g_log_level;
+    return atomic_load_explicit(&g_log_level, memory_order_relaxed);
 }
 
 /* Redirect log output to `fp`, or reset to stderr when `fp` is NULL.
@@ -124,7 +126,7 @@ void pokiLogv(int level, const char *component, const char *fmt, va_list ap) {
     const char *lname = pokiLogLevelName(level);
     int n = 0;
 
-    if (level > g_log_level) return;
+    if (level > atomic_load_explicit(&g_log_level, memory_order_relaxed)) return;
     if (fmt == NULL) fmt = "(null)";
 
     n = vsnprintf(msg, sizeof(msg), fmt, ap);

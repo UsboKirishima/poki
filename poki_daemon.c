@@ -23,6 +23,11 @@
  * Capture is lazy: no microphone or fixture is opened until a client asks
  * for LISTEN_START, and the backend is closed again when the session ends so
  * the daemon is quiet and releases the device while idle.
+ *
+ * STT model loading/inference and opt-in LLM requests run on one worker thread
+ * (pokiWorker) so the main epoll loop stays responsive to IPC, timers, capture
+ * draining and the floating GUI. The worker owns its STT engine; all state
+ * machine transitions and UI updates happen back on the main thread.
  */
 
 #include "poki_action.h"
@@ -42,6 +47,7 @@
 #include "poki_text.h"
 #include "poki_uistate.h"
 #include "poki_vad.h"
+#include "poki_worker.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -132,15 +138,18 @@ struct pokiDaemon {
     char stt_model[POKI_CFG_STT_MODEL_MAX];   /* Empty disables STT. */
     char stt_language[POKI_STT_LANGUAGE_MAX]; /* "auto" or two-letter code. */
     int stt_min_confidence;                   /* 0..100 inclusive. */
-    pokiStt *stt;                             /* Lazy engine, NULL until used. */
+    pokiWorker *worker;                       /* Worker thread for STT/LLM jobs. */
+    int worker_fd;                            /* Registered worker done fd, or -1. */
 
     /* Active listen session (at most one at a time). */
-    pokiCapture *capture;   /* Non-NULL while a session is active. */
+    pokiCapture *capture;   /* Non-NULL while a capture is active. */
     int capture_fd;         /* Registered capture eventfd, or -1. */
     int listen_timer;       /* One-shot timeout timer id, or -1. */
-    int listening;          /* 1 between LISTEN_START and finish. */
+    int listening;          /* 1 until STT result is applied, then 0. */
     int listen_mode;        /* enum pokiListenMode. */
     char listen_result[32]; /* "idle", "listening", "speech", ... */
+    int stt_pending;        /* 1 while an STT job is in flight for the session. */
+    unsigned stt_job_id;    /* Id of that job; stale results are ignored. */
 
     /* Wake-word and command pipeline configuration. */
     int wake_enabled;                       /* 1: keep a wake capture armed. */
@@ -631,29 +640,10 @@ static const char *listenModeName(int mode) {
 static void processCommand(struct pokiDaemon *d, const char *text, int rearm_wake);
 static void maybeStartWake(struct pokiDaemon *d);
 static void onListenFinished(struct pokiDaemon *d, int mode, const char *result);
+static void completeListening(struct pokiDaemon *d, int mode, const char *result);
 static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcFrame *resp);
 static void daemonUiSet(struct pokiDaemon *d, int mode, const char *text);
-
-/* Create the configured STT engine on first use. The model is never loaded
- * while pokid sits idle, matching the lazy-model startup rule. Model loading
- * and Whisper inference can take seconds and currently run on the main loop;
- * a dedicated worker thread is planned. */
-static int daemonEnsureStt(struct pokiDaemon *d) {
-    pokiSttConfig cfg;
-    int rc = POKI_OK;
-
-    if (d->stt != NULL) return POKI_OK;
-    pokiSttConfigInit(&cfg);
-    cfg.min_confidence = d->stt_min_confidence;
-    snprintf(cfg.language, sizeof(cfg.language), "%s", d->stt_language);
-    rc = pokiSttCreate(d->stt_engine, d->stt_model, &cfg, &d->stt);
-    if (rc != POKI_OK) {
-        pokiLogWarn("stt", "cannot load model '%s' with engine '%s': %s", d->stt_model,
-                    d->stt_engine, pokiStrError(rc));
-        d->stt = NULL;
-    }
-    return rc;
-}
+static void onWorker(pokiEvLoop *loop, int fd, unsigned events, void *user);
 
 /* Format an error reply payload. `code` is a stable machine-readable token. */
 static void replyError(pokiIpcFrame *resp, const char *code) {
@@ -690,8 +680,30 @@ static void fillListenStatus(struct pokiDaemon *d, char *buf, size_t buf_size) {
 static void onCapture(pokiEvLoop *loop, int fd, unsigned events, void *user);
 static void onListenTimeout(pokiEvLoop *loop, int timer_id, void *user);
 
-/* Stop and close the active session (if any), keeping a stats snapshot so
- * LISTEN_STATUS can report how it ended. Safe to call when not listening. */
+/* Complete a finished session on the main thread and hand the result to the
+ * wake/command pipeline. Called either immediately from finishListening() or
+ * later from onWorker() once the STT job has returned. */
+static void completeListening(struct pokiDaemon *d, int mode, const char *result) {
+    d->listening = 0;
+    d->listen_mode = POKI_LISTEN_NONE;
+    d->stt_pending = 0;
+    snprintf(d->listen_result, sizeof(d->listen_result), "%s", result);
+    pokiLogInfo("listen",
+                "finished: mode=%s result=%s frames=%llu speech_frames=%llu speech_starts=%llu "
+                "speech_ends=%llu dropped_bytes=%llu eos=%d",
+                listenModeName(mode), result, (unsigned long long)d->last_stats.frames,
+                (unsigned long long)d->last_stats.speech_frames,
+                (unsigned long long)d->last_stats.speech_starts,
+                (unsigned long long)d->last_stats.speech_ends,
+                (unsigned long long)d->last_stats.dropped_bytes, d->last_stats.eos);
+    onListenFinished(d, mode, result);
+}
+
+/* Stop and close the active capture (if any), keeping a stats snapshot so
+ * LISTEN_STATUS can report how it ended. Speech utterances are copied and
+ * queued to the STT worker; `listening` stays 1 until the transcript arrives
+ * so CLI polling does not observe a half-finished session. Cancellation while
+ * a job is in flight discards that job's result via `stt_job_id`. */
 static void finishListening(struct pokiDaemon *d, const char *result) {
     pokiCaptureStats st;
     int rc = POKI_OK;
@@ -713,29 +725,31 @@ static void finishListening(struct pokiDaemon *d, const char *result) {
         if (rc != POKI_OK && rc != POKI_ESTATE)
             pokiLogWarn("listen", "capture stop failed: %s", pokiStrError(rc));
 
-        /* Transcribe before freeing the capture object because the utterance
-         * buffer is owned by it. The transcript is only logged at DEBUG. */
-        if (strcmp(result, "speech") == 0 && d->stt_model[0] != '\0') {
+        /* Copy the utterance before freeing the capture object, then queue it
+         * to the worker so model load/inference never blocks the event loop. */
+        if (strcmp(result, "speech") == 0 && d->stt_model[0] != '\0' && d->worker != NULL) {
             size_t samples = 0;
             int truncated = 0;
             const int16_t *pcm = pokiCaptureUtterance(d->capture, &samples, &truncated);
-            if (daemonEnsureStt(d) != POKI_OK) {
-                d->last_stt_state = POKI_STT_SESSION_ERROR;
-            } else if (pcm != NULL && samples > 0) {
-                char text[POKI_STT_TEXT_MAX];
-                int confidence = 0;
-                int trc = pokiSttTranscribe(d->stt, pcm, samples, text, sizeof(text), &confidence);
-                if (trc != POKI_OK) {
-                    pokiLogWarn("stt", "transcription failed: %s", pokiStrError(trc));
-                    d->last_stt_state = POKI_STT_SESSION_ERROR;
-                } else {
-                    snprintf(d->last_text, sizeof(d->last_text), "%s", text);
-                    d->last_confidence = confidence;
-                    d->last_stt_state = POKI_STT_SESSION_OK;
-                    pokiLogInfo("stt", "transcribed %zu samples (confidence=%d, truncated=%d)",
-                                samples, confidence, truncated);
-                    pokiLogDebug("stt", "transcript: %s", d->last_text);
+            unsigned id = 0;
+
+            if (pcm != NULL && samples > 0) {
+                rc = pokiWorkerSubmitStt(d->worker, pcm, samples, mode, result, &id);
+                if (rc == POKI_OK) {
+                    d->stt_pending = 1;
+                    d->stt_job_id = id;
+                    d->last_stt_state = POKI_STT_SESSION_PENDING;
+                    d->last_text[0] = '\0';
+                    d->last_confidence = 0;
+                    pokiCaptureGetStats(d->capture, &st);
+                    d->last_stats = st;
+                    pokiCaptureFree(d->capture);
+                    d->capture = NULL;
+                    snprintf(d->listen_result, sizeof(d->listen_result), "%s", result);
+                    return;
                 }
+                pokiLogWarn("stt", "cannot queue transcription: %s", pokiStrError(rc));
+                d->last_stt_state = POKI_STT_SESSION_ERROR;
             } else {
                 d->last_stt_state = POKI_STT_SESSION_OK;
                 d->last_confidence = 0;
@@ -750,18 +764,9 @@ static void finishListening(struct pokiDaemon *d, const char *result) {
         pokiCaptureFree(d->capture);
         d->capture = NULL;
     }
-    d->listening = 0;
-    d->listen_mode = POKI_LISTEN_NONE;
-    snprintf(d->listen_result, sizeof(d->listen_result), "%s", result);
-    pokiLogInfo("listen",
-                "finished: mode=%s result=%s frames=%llu speech_frames=%llu speech_starts=%llu "
-                "speech_ends=%llu dropped_bytes=%llu eos=%d",
-                listenModeName(mode), result, (unsigned long long)d->last_stats.frames,
-                (unsigned long long)d->last_stats.speech_frames,
-                (unsigned long long)d->last_stats.speech_starts,
-                (unsigned long long)d->last_stats.speech_ends,
-                (unsigned long long)d->last_stats.dropped_bytes, d->last_stats.eos);
-    onListenFinished(d, mode, result);
+    /* A cancelled session while STT was pending invalidates that job's result. */
+    d->stt_pending = 0;
+    completeListening(d, mode, result);
 }
 
 static void cancelWakeRearm(struct pokiDaemon *d) {
@@ -1128,6 +1133,9 @@ static void processCommand(struct pokiDaemon *d, const char *text, int rearm_wak
 
     {
         pokiLlmRequest req;
+        unsigned id = 0;
+
+        daemonUiSet(d, POKI_UI_MODE_THINKING, "Sto pensando...");
         memset(&req, 0, sizeof(req));
         req.provider = d->llm_provider;
         req.model = d->llm_model;
@@ -1137,31 +1145,38 @@ static void processCommand(struct pokiDaemon *d, const char *text, int rearm_wak
         req.max_tokens = d->llm_max_tokens;
         req.timeout_ms = d->llm_timeout_ms;
         req.cancel = NULL;
-        daemonUiSet(d, POKI_UI_MODE_THINKING, "Sto pensando...");
-        reply[0] = '\0';
-        rc = pokiLlmComplete(&req, reply, sizeof(reply));
-        if (rc == POKI_OK) {
-            pokiLogInfo("llm", "reply from provider '%s' (%zu bytes)", d->llm_provider,
-                        strlen(reply));
-            daemonUiSet(d, POKI_UI_MODE_REPLY, reply);
-        } else if (rc == POKI_EPERM) {
-            pokiLogWarn("llm", "provider '%s' is not configured", d->llm_provider);
-            daemonUiSet(d, POKI_UI_MODE_ERROR,
-                        "Credenziali LLM mancanti: usa `poki auth set` oppure avvia un servizio "
-                        "locale.");
-        } else if (rc == POKI_ETIMEOUT) {
-            pokiLogWarn("llm", "provider '%s' timed out", d->llm_provider);
-            daemonUiSet(d, POKI_UI_MODE_ERROR, "Il servizio LLM non risponde in tempo.");
-        } else if (rc == POKI_EPARSE) {
-            pokiLogWarn("llm", "provider '%s' returned an invalid reply", d->llm_provider);
-            daemonUiSet(d, POKI_UI_MODE_ERROR, "Risposta LLM non valida.");
-        } else {
-            pokiLogWarn("llm", "provider '%s' request failed: %s", d->llm_provider,
-                        pokiStrError(rc));
+        rc = pokiWorkerSubmitLlm(d->worker, &req, rearm_wake, "llm", &id);
+        if (rc != POKI_OK) {
+            pokiLogWarn("llm", "cannot queue LLM request: %s", pokiStrError(rc));
             daemonUiSet(d, POKI_UI_MODE_ERROR, "Errore del servizio LLM.");
+            if (rearm_wake) maybeStartWake(d);
         }
     }
-    if (rearm_wake) maybeStartWake(d);
+}
+
+/* Publish an LLM worker result to the UI and rearm wake capture when the
+ * originating command asked for it. Runs on the main thread only. */
+static void onLlmResult(struct pokiDaemon *d, const pokiWorkerResult *res) {
+    int rc = res->status;
+
+    if (rc == POKI_OK) {
+        daemonUiSet(d, POKI_UI_MODE_REPLY, res->text);
+    } else if (rc == POKI_EPERM) {
+        pokiLogWarn("llm", "provider '%s' is not configured", d->llm_provider);
+        daemonUiSet(d, POKI_UI_MODE_ERROR,
+                    "Credenziali LLM mancanti: usa `poki auth set` oppure avvia un servizio "
+                    "locale.");
+    } else if (rc == POKI_ETIMEOUT) {
+        pokiLogWarn("llm", "provider '%s' timed out", d->llm_provider);
+        daemonUiSet(d, POKI_UI_MODE_ERROR, "Il servizio LLM non risponde in tempo.");
+    } else if (rc == POKI_EPARSE) {
+        pokiLogWarn("llm", "provider '%s' returned an invalid reply", d->llm_provider);
+        daemonUiSet(d, POKI_UI_MODE_ERROR, "Risposta LLM non valida.");
+    } else {
+        pokiLogWarn("llm", "provider '%s' request failed: %s", d->llm_provider, pokiStrError(rc));
+        daemonUiSet(d, POKI_UI_MODE_ERROR, "Errore del servizio LLM.");
+    }
+    if (res->mode) maybeStartWake(d);
 }
 
 /* Continue the wake pipeline after a capture session ends:
@@ -1241,6 +1256,50 @@ static void onListenFinished(struct pokiDaemon *d, int mode, const char *result)
         daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
         if (!cancelled) maybeStartWake(d);
     }
+}
+
+/* Apply the transcript returned by the worker to the paused session and
+ * resume the wake/command pipeline. Stale results from cancelled sessions are
+ * ignored by matching `stt_job_id`. */
+static void onSttResult(struct pokiDaemon *d, const pokiWorkerResult *res) {
+    if (!d->stt_pending || res->id != d->stt_job_id) return;
+    d->stt_pending = 0;
+    d->last_text[0] = '\0';
+    d->last_confidence = 0;
+    if (res->status == POKI_OK) {
+        snprintf(d->last_text, sizeof(d->last_text), "%s", res->text);
+        d->last_confidence = res->confidence;
+        d->last_stt_state = POKI_STT_SESSION_OK;
+        pokiLogDebug("stt", "transcript: %s", d->last_text);
+    } else {
+        d->last_stt_state = POKI_STT_SESSION_ERROR;
+    }
+    completeListening(d, res->mode, res->tag);
+}
+
+/* Event-loop callback for worker completions. Drain the eventfd first so the
+ * level-triggered epoll registration clears, then pop every ready job. */
+static void onWorker(pokiEvLoop *loop, int fd, unsigned events, void *user) {
+    struct pokiDaemon *d = (struct pokiDaemon *)user;
+    pokiWorkerResult res;
+    uint64_t val = 0;
+    ssize_t n = 0;
+    int pr = 0;
+    (void)loop;
+    (void)events;
+
+    for (;;) {
+        n = read(fd, &val, sizeof(val));
+        if (n == (ssize_t)sizeof(val) || (n < 0 && errno == EAGAIN)) break;
+        if (n < 0 && errno == EINTR) continue;
+        pokiLogWarn("worker", "result eventfd read failed");
+        return;
+    }
+    while ((pr = pokiWorkerPoll(d->worker, &res)) == 1) {
+        if (res.kind == POKI_WORKER_STT) onSttResult(d, &res);
+        else if (res.kind == POKI_WORKER_LLM) onLlmResult(d, &res);
+    }
+    if (pr < 0) pokiLogWarn("worker", "poll failed: %s", pokiStrError(pr));
 }
 
 /* Handle capture eventfd wakeups: drain all ready audio, update VAD, and
@@ -1449,6 +1508,7 @@ int main(int argc, char **argv) {
     memset(&d, 0, sizeof(d));
     d.listen_fd = -1;
     d.capture_fd = -1;
+    d.worker_fd = -1;
     d.listen_timer = -1;
     d.wake_rearm_timer = -1;
     d.ui_hide_timer = -1;
@@ -1532,6 +1592,28 @@ int main(int argc, char **argv) {
         pokiLogWarn("daemon", "signalfd setup failed; signals may not be handled cleanly");
     }
 
+    {
+        pokiWorkerConfig wcfg;
+        pokiSttConfig scfg;
+        memset(&wcfg, 0, sizeof(wcfg));
+        pokiSttConfigInit(&scfg);
+        scfg.min_confidence = d.stt_min_confidence;
+        snprintf(scfg.language, sizeof(scfg.language), "%s", d.stt_language);
+        wcfg.stt_engine = d.stt_engine;
+        wcfg.stt_model = d.stt_model;
+        wcfg.stt_cfg = &scfg;
+        d.worker = pokiWorkerCreate(&wcfg);
+        if (d.worker == NULL) {
+            fprintf(stderr, "pokid: failed to start STT/LLM worker thread\n");
+            return 1;
+        }
+        d.worker_fd = pokiWorkerFd(d.worker);
+        if (pokiEvLoopAddFd(d.loop, d.worker_fd, POKI_EV_READ, onWorker, &d) != POKI_OK) {
+            fprintf(stderr, "pokid: failed to register worker fd\n");
+            return 1;
+        }
+    }
+
     maybeStartWake(&d);
     pokiLogInfo("daemon", "pokid %s ready (state=%s socket=%s)", pokiVersion(), stateName(d.state),
                 d.socket_path);
@@ -1547,7 +1629,8 @@ int main(int argc, char **argv) {
     cancelUiHide(&d);
     if (d.gui_pid > 0) (void)kill(d.gui_pid, SIGTERM);
 
-    pokiSttFree(d.stt);
+    pokiWorkerFree(d.worker);
+    d.worker = NULL;
     if (sfd >= 0) close(sfd);
     if (d.listen_fd >= 0) close(d.listen_fd);
     unlink(d.socket_path);
