@@ -33,7 +33,11 @@ audio.backend auto
 # fake backend, the path to a raw PCM fixture interpreted in the format below.
 # Leave it unset for the backend default, or uncomment one example:
 # audio.device default
+# audio.device pulse
 # audio.device /path/to/fixture.pcm
+# If "default" cannot open the microphone on a PipeWire/PulseAudio system,
+# set audio.device pulse and export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
+# (or point ALSA's default PCM at the Pulse plugins in ~/.asoundrc).
 
 # audio.sample_rate is the requested capture rate in Hz (8000..192000).
 audio.sample_rate 16000
