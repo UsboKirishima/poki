@@ -21,11 +21,10 @@
 
 /* Exact-match phrase tables per intent. Each list ends with NULL. */
 static const char *const volume_up_phrases[] = {
-    "volume up",         "turn up the volume", "turn the volume up",
-    "volume su",         "alza il volume",     "alza volume",
-    "aumenta il volume", "aumenta volume",     "alza l audio",
-    "alza audio",        "aumenta l audio",    "aumenta audio",
-    "piu alto",          "piu forte",          NULL /* Terminator. */
+    "volume up",      "turn up the volume", "turn the volume up", "volume su",
+    "alza il volume", "alse il volume",     "alza volume",        "aumenta il volume",
+    "aumenta volume", "alza l audio",       "alza audio",         "aumenta l audio",
+    "aumenta audio",  "piu alto",           "piu forte",          NULL /* Terminator. */
 };
 
 static const char *const volume_down_phrases[] = {
@@ -108,9 +107,19 @@ static const char *const media_previous_phrases[] = {
 };
 
 static const char *const time_phrases[] = {
-    "che ore sono", "che ora e",       "che ore sono adesso", "dimmi l ora",
-    "che ora fa",   "what time is it", "what time is it now", "current time",
-    "time",         "ora attuale",     "che ore sono ora",    NULL /* Terminator. */
+    "che ore sono",
+    "che ora e",
+    "che ore sono adesso",
+    "dimmi l ora",
+    "che ora fa",
+    "what time is it",
+    "what time is it now",
+    "current time",
+    "time",
+    "ora attuale",
+    "che ore sono ora",
+    "chiore sono",
+    NULL /* Terminator. */
 };
 
 static const char *const date_phrases[] = {
@@ -158,14 +167,78 @@ static const char *const volume_set_suffixes[] = {
  * Helpers
  * ==========================================================================*/
 
+/* Longest phrase length accepted by the bounded edit-distance helper. All
+ * phrase-table entries and all spoken commands we try to match are far shorter
+ * than this; longer input is intentionally ignored by fuzzy matching. */
+#define POKI_INTENT_PHRASE_MAX 64u
+
 /* Return 1 when `s` equals any phrase in the NULL-terminated table. */
-static int phraseMatches(const char *s, const char *const *table) {
+static int phraseMatchesExact(const char *s, const char *const *table) {
     size_t i = 0;
 
     for (i = 0; table[i] != NULL; i++) {
         if (strcmp(s, table[i]) == 0) return 1;
     }
     return 0;
+}
+
+/* Return the Levenshtein distance between two short strings, or `limit + 1`
+ * as soon as it exceeds `limit`. Two fixed stack rows avoid any allocation;
+ * rows are bounded so long/untrusted transcripts cannot overflow them. */
+static size_t boundedEditDistance(const char *a, const char *b, size_t limit) {
+    size_t alen = strlen(a);
+    size_t blen = strlen(b);
+    unsigned char prev[POKI_INTENT_PHRASE_MAX];
+    unsigned char cur[POKI_INTENT_PHRASE_MAX];
+    size_t i = 0;
+    size_t j = 0;
+
+    if (alen >= POKI_INTENT_PHRASE_MAX || blen >= POKI_INTENT_PHRASE_MAX) return limit + 1u;
+    for (j = 0; j <= blen; j++)
+        prev[j] = j <= limit ? (unsigned char)j : (unsigned char)(limit + 1u);
+    for (i = 1; i <= alen; i++) {
+        size_t best = i <= limit ? i : limit + 1u;
+        cur[0] = (unsigned char)best;
+        for (j = 1; j <= blen; j++) {
+            size_t sub = prev[j - 1u] + (a[i - 1u] != b[j - 1u] ? 1u : 0u);
+            size_t del = prev[j] + 1u;
+            size_t ins = cur[j - 1u] + 1u;
+            best = sub < del ? sub : del;
+            if (ins < best) best = ins;
+            cur[j] = best > limit ? (unsigned char)(limit + 1u) : (unsigned char)best;
+        }
+        for (j = 0; j <= blen; j++)
+            prev[j] = cur[j];
+    }
+    return prev[blen];
+}
+
+/* Return 1 when `s` is within one edit (or two for long phrases) of any entry
+ * in `table`. Local STT tiny models regularly substitute a single vowel
+ * ("Alze il volume" for "Alza il volume", "mette in pausa" for "metti in
+ * pausa"). The tight bound keeps distinct intents such as "volume su" and
+ * "volume giu" (two edits apart) strictly separate, and free-form questions
+ * still fall through to the LLM path. */
+static int phraseMatchesNear(const char *s, const char *const *table) {
+    size_t len = strlen(s);
+    size_t allowed = len >= 20u ? 2u : 1u;
+    size_t i = 0;
+
+    if (len == 0 || len >= POKI_INTENT_PHRASE_MAX) return 0;
+    for (i = 0; table[i] != NULL; i++) {
+        size_t plen = strlen(table[i]);
+
+        if (plen == 0 || plen >= POKI_INTENT_PHRASE_MAX) continue;
+        if (plen + allowed < len || len + allowed < plen) continue;
+        if (boundedEditDistance(s, table[i], allowed) <= allowed) return 1;
+    }
+    return 0;
+}
+
+/* Exact match first; tolerant match only as an ASR-error fallback. */
+static int phraseMatches(const char *s, const char *const *table) {
+    if (phraseMatchesExact(s, table)) return 1;
+    return phraseMatchesNear(s, table);
 }
 
 /* Parse a decimal percentage at `s`: one to three digits in 0..100 followed by
@@ -228,7 +301,7 @@ int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *res
     if (rc != POKI_OK) return rc == POKI_EFULL ? POKI_EINVAL : rc;
     wlen = strlen(norm_wake);
     if (wlen == 0) return POKI_EINVAL;
-    poki_variant = phraseMatches(norm_wake, poki_wake_variants);
+    poki_variant = phraseMatchesExact(norm_wake, poki_wake_variants);
 
     for (i = 0; greetings[i] != NULL; i++) {
         size_t glen = strlen(greetings[i]);
@@ -246,7 +319,7 @@ int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *res
         if (tlen == 0 || tlen >= sizeof(token)) return 0;
         memcpy(token, p, tlen);
         token[tlen] = '\0';
-        if (!phraseMatches(token, poki_wake_variants)) return 0;
+        if (!phraseMatchesExact(token, poki_wake_variants)) return 0;
         p += tlen;
     } else {
         if (strncmp(p, norm_wake, wlen) != 0) return 0;

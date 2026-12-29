@@ -143,11 +143,50 @@ static int test_parse_none_and_errors(void) {
     return 0;
 }
 
+/* Tiny local STT models emit single-letter substitutions on short commands.
+ * Fuzzy matching must absorb those without collapsing distinct intents. */
+static int test_parse_asr_variants(void) {
+    pokiIntent in;
+    static const struct {
+        const char *text;
+        int kind;
+    } cases[] = {
+        {"alze il volume", POKI_INTENT_VOLUME_UP},
+        {"alse il volume", POKI_INTENT_VOLUME_UP},
+        {"alza il volune", POKI_INTENT_VOLUME_UP},
+        {"abbassa il volune", POKI_INTENT_VOLUME_DOWN},
+        {"mette in pausa", POKI_INTENT_MEDIA_PAUSE},
+        {"metti in paussa", POKI_INTENT_MEDIA_PAUSE},
+        {"chiore sono", POKI_INTENT_TIME},
+        {"che giorno e oggi", POKI_INTENT_DATE},
+        {NULL, 0} /* Terminator. */
+    };
+    size_t i = 0;
+
+    for (i = 0; cases[i].text != NULL; i++) {
+        ASSERT_EQ(pokiIntentParse(cases[i].text, &in), POKI_OK);
+        ASSERT_EQ(in.kind, cases[i].kind);
+    }
+    /* Two edits apart: volume up / down must never merge. */
+    ASSERT_EQ(pokiIntentParse("volume giu", &in), POKI_OK);
+    ASSERT_EQ(in.kind, POKI_INTENT_VOLUME_DOWN);
+    ASSERT_EQ(pokiIntentParse("volume su", &in), POKI_OK);
+    ASSERT_EQ(in.kind, POKI_INTENT_VOLUME_UP);
+    /* Free-form questions remain unmatched for the opt-in LLM path. */
+    ASSERT_EQ(pokiIntentParse("che cosa fa la luna", &in), POKI_ENOTFOUND);
+    ASSERT_EQ(pokiIntentParse("what date is it", &in), POKI_OK);
+    ASSERT_EQ(in.kind, POKI_INTENT_DATE);
+    ASSERT_EQ(pokiIntentParse("what time is it", &in), POKI_OK);
+    ASSERT_EQ(in.kind, POKI_INTENT_TIME);
+    return 0;
+}
+
 int main(void) {
     TEST(test_wake_basic);
     TEST(test_wake_no_match_and_errors);
     TEST(test_parse_actions);
     TEST(test_parse_volume_set);
+    TEST(test_parse_asr_variants);
     TEST(test_parse_none_and_errors);
     TEST_SUMMARY();
 }
