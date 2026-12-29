@@ -586,12 +586,165 @@ static int jsonWalk(jsonCursor *c, const jsonStep *path, size_t steps, size_t st
     }
 }
 
+/* Parse one Gemini `content.parts[]` object. Sets `*is_thought` if
+ * `"thought": true` is present, and decodes `"text"` into `out` when found.
+ * Expects `c` to be positioned just after the opening '{'. */
+static int jsonReadGeminiPart(jsonCursor *c, int *is_thought, int *has_text, char *out,
+                              size_t out_size, size_t *out_len) {
+    *is_thought = 0;
+    *has_text = 0;
+    if (out != NULL && out_size > 0) out[0] = '\0';
+    if (out_len != NULL) *out_len = 0;
+
+    jsonSkipWs(c);
+    if (c->pos < c->len && c->s[c->pos] == '}') {
+        c->pos++;
+        return POKI_OK;
+    }
+    for (;;) {
+        char key[64];
+        size_t key_len = 0;
+        int rc = 0;
+        jsonSkipWs(c);
+        rc = jsonParseString(c, key, sizeof(key), &key_len);
+        if (rc != POKI_OK) return rc;
+        jsonSkipWs(c);
+        if (c->pos >= c->len || c->s[c->pos] != ':') return POKI_EPARSE;
+        c->pos++;
+        jsonSkipWs(c);
+        if (strcmp(key, "thought") == 0) {
+            if (c->pos + 4u <= c->len && memcmp(c->s + c->pos, "true", 4u) == 0) {
+                *is_thought = 1;
+                c->pos += 4u;
+            } else {
+                rc = jsonSkipValue(c, 0);
+                if (rc != POKI_OK) return rc;
+            }
+        } else if (strcmp(key, "text") == 0 && c->pos < c->len && c->s[c->pos] == '"') {
+            rc = jsonParseString(c, out, out_size, out_len);
+            if (rc != POKI_OK) return rc;
+            *has_text = 1;
+        } else {
+            rc = jsonSkipValue(c, 0);
+            if (rc != POKI_OK) return rc;
+        }
+        jsonSkipWs(c);
+        if (c->pos >= c->len) return POKI_EPARSE;
+        if (c->s[c->pos] == ',') {
+            c->pos++;
+            continue;
+        }
+        if (c->s[c->pos] == '}') {
+            c->pos++;
+            return POKI_OK;
+        }
+        return POKI_EPARSE;
+    }
+}
+
+/* Locate `candidates[0].content.parts[]` in a validated Gemini reply and
+ * return the text of the first non-thought part. */
+static int jsonFindGeminiReply(jsonCursor *c, char *out, size_t out_size, size_t *out_len) {
+    static const jsonStep parts_path[] = {
+        {0, "candidates", 0}, {1, NULL, 0}, {0, "content", 0}, {0, "parts", 0}};
+    size_t i = 0;
+
+    for (i = 0; i < sizeof(parts_path) / sizeof(parts_path[0]); i++) {
+        jsonSkipWs(c);
+        if (c->pos >= c->len) return POKI_ENOTFOUND;
+        if (parts_path[i].is_index) {
+            size_t idx = 0;
+            if (c->s[c->pos] != '[') return POKI_ENOTFOUND;
+            c->pos++;
+            for (idx = 0;; idx++) {
+                jsonSkipWs(c);
+                if (c->pos >= c->len) return POKI_EPARSE;
+                if (c->s[c->pos] == ']') return POKI_ENOTFOUND;
+                if (idx == parts_path[i].index) break;
+                {
+                    int rc = jsonSkipValue(c, 0);
+                    if (rc != POKI_OK) return rc;
+                }
+                jsonSkipWs(c);
+                if (c->pos >= c->len) return POKI_EPARSE;
+                if (c->s[c->pos] == ',') {
+                    c->pos++;
+                    continue;
+                }
+                if (c->s[c->pos] == ']') return POKI_ENOTFOUND;
+                return POKI_EPARSE;
+            }
+        } else {
+            if (c->s[c->pos] != '{') return POKI_ENOTFOUND;
+            c->pos++;
+            jsonSkipWs(c);
+            if (c->pos < c->len && c->s[c->pos] == '}') return POKI_ENOTFOUND;
+            for (;;) {
+                char key[64];
+                size_t key_len = 0;
+                int rc = 0;
+                jsonSkipWs(c);
+                rc = jsonParseString(c, key, sizeof(key), &key_len);
+                if (rc != POKI_OK) return rc;
+                jsonSkipWs(c);
+                if (c->pos >= c->len || c->s[c->pos] != ':') return POKI_EPARSE;
+                c->pos++;
+                jsonSkipWs(c);
+                if (strcmp(key, parts_path[i].key) == 0) break;
+                rc = jsonSkipValue(c, 0);
+                if (rc != POKI_OK) return rc;
+                jsonSkipWs(c);
+                if (c->pos >= c->len) return POKI_EPARSE;
+                if (c->s[c->pos] == ',') {
+                    c->pos++;
+                    continue;
+                }
+                if (c->s[c->pos] == '}') return POKI_ENOTFOUND;
+                return POKI_EPARSE;
+            }
+        }
+    }
+
+    jsonSkipWs(c);
+    if (c->pos >= c->len || c->s[c->pos] != '[') return POKI_ENOTFOUND;
+    c->pos++;
+    for (;;) {
+        int is_thought = 0;
+        int has_text = 0;
+        size_t part_len = 0;
+        int rc = 0;
+
+        jsonSkipWs(c);
+        if (c->pos >= c->len) return POKI_EPARSE;
+        if (c->s[c->pos] == ']') return POKI_ENOTFOUND;
+        if (c->s[c->pos] == '{') {
+            c->pos++;
+            rc = jsonReadGeminiPart(c, &is_thought, &has_text, out, out_size, &part_len);
+            if (rc != POKI_OK) return rc;
+            if (!is_thought && has_text && part_len > 0) {
+                if (out_len != NULL) *out_len = part_len;
+                return POKI_OK;
+            }
+            if (out != NULL && out_size > 0) out[0] = '\0';
+        } else {
+            rc = jsonSkipValue(c, 0);
+            if (rc != POKI_OK) return rc;
+        }
+        jsonSkipWs(c);
+        if (c->pos >= c->len) return POKI_EPARSE;
+        if (c->s[c->pos] == ',') {
+            c->pos++;
+            continue;
+        }
+        if (c->s[c->pos] == ']') return POKI_ENOTFOUND;
+        return POKI_EPARSE;
+    }
+}
+
 int pokiLlmParseReply(int format, const char *body, size_t body_len, char *out, size_t out_size) {
     static const jsonStep openai_path[] = {
         {0, "choices", 0}, {1, NULL, 0}, {0, "message", 0}, {0, "content", 0}};
     static const jsonStep anthropic_path[] = {{0, "content", 0}, {1, NULL, 0}, {0, "text", 0}};
-    static const jsonStep gemini_path[] = {{0, "candidates", 0}, {1, NULL, 0}, {0, "content", 0},
-                                           {0, "parts", 0},      {1, NULL, 0}, {0, "text", 0}};
     const jsonStep *path = NULL;
     size_t steps = 0;
     size_t out_len = 0;
@@ -611,23 +764,23 @@ int pokiLlmParseReply(int format, const char *body, size_t body_len, char *out, 
     jsonSkipWs(&validate);
     if (validate.pos != validate.len) return POKI_EPARSE;
 
+    walk.s = body;
+    walk.len = body_len;
+    walk.pos = 0;
     if (format == POKI_LLM_FORMAT_OPENAI) {
         path = openai_path;
         steps = sizeof(openai_path) / sizeof(openai_path[0]);
+        rc = jsonWalk(&walk, path, steps, 0, out, out_size, &out_len);
     } else if (format == POKI_LLM_FORMAT_ANTHROPIC) {
         path = anthropic_path;
         steps = sizeof(anthropic_path) / sizeof(anthropic_path[0]);
+        rc = jsonWalk(&walk, path, steps, 0, out, out_size, &out_len);
     } else if (format == POKI_LLM_FORMAT_GEMINI) {
-        path = gemini_path;
-        steps = sizeof(gemini_path) / sizeof(gemini_path[0]);
+        rc = jsonFindGeminiReply(&walk, out, out_size, &out_len);
     } else {
         return POKI_EINVAL;
     }
 
-    walk.s = body;
-    walk.len = body_len;
-    walk.pos = 0;
-    rc = jsonWalk(&walk, path, steps, 0, out, out_size, &out_len);
     if (rc == POKI_ENOTFOUND) {
         out[0] = '\0';
         return POKI_EPARSE;

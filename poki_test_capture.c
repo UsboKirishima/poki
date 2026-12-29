@@ -107,6 +107,7 @@ static int test_create_errors(void) {
     ASSERT_NULL(cfg.backend);
     ASSERT_TRUE(cfg.ring_cap_bytes == 0);
     ASSERT_TRUE(cfg.utterance_max_samples == 0);
+    ASSERT_EQ(cfg.utterance_wait_for_speech, 0);
 
     cfg.backend = "nope";
     ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_ENOTFOUND);
@@ -270,6 +271,67 @@ static int test_utterance_truncation(void) {
     return 0;
 }
 
+static int test_utterance_wait_for_speech(void) {
+    /* 20 silent frames, 4 speech frames, 4 silent frames: long silence before
+     * speech must slide without truncating and must keep the speech frames. */
+    enum {
+        FRAMES = 28,
+        SAMPLES = FRAMES * (int)POKI_VAD_FRAME_SAMPLES,
+        CAP_SAMPLES = 12 * (int)POKI_VAD_FRAME_SAMPLES
+    };
+    int16_t fixture[SAMPLES];
+    char path[64];
+    pokiCaptureConfig cfg;
+    pokiVadConfig vad;
+    pokiCapture *cap = NULL;
+    pokiCaptureStats stats;
+    unsigned events = 0;
+    const int16_t *utter = NULL;
+    size_t samples = 0;
+    size_t i = 0;
+    int truncated = 1;
+    int saw_speech_sample = 0;
+
+    for (i = 0; i < (size_t)SAMPLES; i++) {
+        size_t frame = i / POKI_VAD_FRAME_SAMPLES;
+        fixture[i] = (frame >= 20u && frame < 24u) ? 8000 : 0;
+    }
+    ASSERT_EQ(writeTempFile(path, sizeof(path), fixture, sizeof(fixture)), 0);
+    fillVadConfig(&vad);
+
+    pokiCaptureConfigInit(&cfg);
+    cfg.backend = "fake";
+    cfg.source = path;
+    cfg.vad = &vad;
+    cfg.utterance_max_samples = (size_t)CAP_SAMPLES;
+    cfg.utterance_wait_for_speech = 1;
+
+    ASSERT_EQ(pokiCaptureCreate(&cfg, &cap), POKI_OK);
+    ASSERT_EQ(pokiCaptureStart(cap), POKI_OK);
+    ASSERT_EQ(drainUntilEos(cap, &events), 0);
+    ASSERT_TRUE((events & POKI_CAPTURE_EVENT_SPEECH_START) != 0);
+
+    utter = pokiCaptureUtterance(cap, &samples, &truncated);
+    ASSERT_NOT_NULL(utter);
+    ASSERT_EQ(truncated, 0);
+    ASSERT_TRUE(samples > 0 && samples <= (size_t)CAP_SAMPLES);
+    for (i = 0; i < samples; i++) {
+        if (utter[i] == 8000) {
+            saw_speech_sample = 1;
+            break;
+        }
+    }
+    ASSERT_TRUE(saw_speech_sample);
+    pokiCaptureGetStats(cap, &stats);
+    ASSERT_EQ(stats.utterance_truncated, 0);
+    ASSERT_EQ(stats.utterance_samples, samples);
+
+    ASSERT_EQ(pokiCaptureStop(cap), POKI_OK);
+    pokiCaptureFree(cap);
+    unlink(path);
+    return 0;
+}
+
 static int test_overflow_drops_whole_chunks(void) {
     enum { FRAMES = 30, SAMPLES = FRAMES * (int)POKI_VAD_FRAME_SAMPLES };
     int16_t fixture[SAMPLES];
@@ -368,6 +430,7 @@ int main(void) {
     TEST(test_create_errors);
     TEST(test_canonical_pipeline_and_restart);
     TEST(test_utterance_truncation);
+    TEST(test_utterance_wait_for_speech);
     TEST(test_overflow_drops_whole_chunks);
     TEST(test_stereo_48k_conversion);
     TEST_SUMMARY();

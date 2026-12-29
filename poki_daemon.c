@@ -85,8 +85,9 @@
 #define POKI_CFG_LLM_TIMEOUT_DEFAULT_MS 15000
 #define POKI_CFG_WAKE_COMMAND_TIMEOUT_MS 10000
 #define POKI_CFG_UI_HIDE_DEFAULT_MS 8000
-#define POKI_DAEMON_ENV_MAX 16u  /* Environment entries forwarded to poki-gui. */
-#define POKI_DAEMON_ENV_LEN 512u /* Bytes per KEY=VALUE entry. */
+#define POKI_DAEMON_WAKE_REARM_MS 250 /* Delay so PTT clients read listening=no. */
+#define POKI_DAEMON_ENV_MAX 16u       /* Environment entries forwarded to poki-gui. */
+#define POKI_DAEMON_ENV_LEN 512u      /* Bytes per KEY=VALUE entry. */
 
 /* Capture session purpose. Distinguishes push-to-talk from the wake-word
  * pipeline; all sessions share the same ring/PCM/VAD/capture machinery. */
@@ -145,6 +146,7 @@ struct pokiDaemon {
     int wake_enabled;                       /* 1: keep a wake capture armed. */
     char wake_word[POKI_CFG_WAKE_WORD_MAX]; /* Configured wake word. */
     int wake_command_timeout_ms;            /* Bound for a bare-wake command. */
+    int wake_rearm_timer;                   /* One-shot post-PTT rearm timer id, or -1. */
 
     /* Optional network LLM configuration (opt-in via llm.enabled). */
     int llm_enabled;                             /* 1: send unmatched commands. */
@@ -613,7 +615,7 @@ static const char *listenModeName(int mode) {
 }
 
 /* Forward declarations for the wake/command/UI pipeline. */
-static void processCommand(struct pokiDaemon *d, const char *text);
+static void processCommand(struct pokiDaemon *d, const char *text, int rearm_wake);
 static void maybeStartWake(struct pokiDaemon *d);
 static void onListenFinished(struct pokiDaemon *d, int mode, const char *result);
 static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcFrame *resp);
@@ -749,6 +751,13 @@ static void finishListening(struct pokiDaemon *d, const char *result) {
     onListenFinished(d, mode, result);
 }
 
+static void cancelWakeRearm(struct pokiDaemon *d) {
+    if (d->wake_rearm_timer >= 0) {
+        (void)pokiEvLoopDelTimer(d->loop, d->wake_rearm_timer);
+        d->wake_rearm_timer = -1;
+    }
+}
+
 /* Start one capture session. `mode` selects WAKE (no timeout, continuous),
  * COMMAND (bounded wait for a command after a bare wake word), or PTT. When
  * `resp` is non-NULL, errors are also written as stable IPC tokens. */
@@ -770,6 +779,7 @@ static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcF
     }
     if (mode == POKI_LISTEN_WAKE && (d->stt_model[0] == '\0' || !d->wake_enabled))
         return POKI_ESTATE;
+    cancelWakeRearm(d);
 
     pokiCaptureConfigInit(&cfg);
     cfg.backend = d->audio_backend;
@@ -782,6 +792,7 @@ static int startCapture(struct pokiDaemon *d, int mode, int timeout_ms, pokiIpcF
     cfg.vad = &d->vad;
     cfg.ring_cap_bytes = d->audio_ring_bytes;
     cfg.utterance_max_samples = d->stt_model[0] != '\0' ? POKI_STT_MAX_SAMPLES : 0u;
+    cfg.utterance_wait_for_speech = (mode == POKI_LISTEN_WAKE);
 
     rc = pokiCaptureCreate(&cfg, &cap);
     if (rc != POKI_OK) {
@@ -1034,10 +1045,32 @@ static void daemonUiSet(struct pokiDaemon *d, int mode, const char *text) {
     if (mode != POKI_UI_MODE_HIDDEN) maybeStartGui(d);
 }
 
+/* One-shot timer callback: resume wake listening after a PTT session gives
+ * the CLI enough time to read listening=no and the final transcript. */
+static void onWakeRearm(pokiEvLoop *loop, int timer_id, void *user) {
+    struct pokiDaemon *d = (struct pokiDaemon *)user;
+    (void)loop;
+    (void)timer_id;
+
+    d->wake_rearm_timer = -1;
+    maybeStartWake(d);
+}
+
+/* Schedule a deferred wake capture rearm after a manual PTT session. */
+static void scheduleWakeRearm(struct pokiDaemon *d) {
+    if (!d->running || d->state == POKI_STATE_MUTED || !d->wake_enabled) return;
+    if (d->stt_model[0] == '\0' || d->listening) return;
+    cancelWakeRearm(d);
+    d->wake_rearm_timer = pokiEvLoopAddTimer(d->loop, POKI_DAEMON_WAKE_REARM_MS, onWakeRearm, d);
+    if (d->wake_rearm_timer < 0) pokiLogWarn("wake", "cannot arm wake rearm timer");
+}
+
 /* Execute one spoken command (already wake-stripped). Deterministic intents
  * go to pokiActionExecute(); anything else goes to the opt-in LLM path and
- * its sanitized reply is published to the GUI state. */
-static void processCommand(struct pokiDaemon *d, const char *text) {
+ * its sanitized reply is published to the GUI state. When `rearm_wake` is 1,
+ * wake capture is restarted right away; PTT passes 0 so the CLI can read
+ * listening=no and the final snapshot before wake resumes. */
+static void processCommand(struct pokiDaemon *d, const char *text, int rearm_wake) {
     char clean[POKI_STT_TEXT_MAX];
     char norm[POKI_STT_TEXT_MAX];
     char reply[POKI_LLM_REPLY_MAX];
@@ -1048,14 +1081,14 @@ static void processCommand(struct pokiDaemon *d, const char *text) {
     rc = pokiTextSanitize(text, strlen(text), clean, sizeof(clean), 0);
     if (rc != POKI_OK && rc != POKI_EFULL) {
         daemonUiSet(d, POKI_UI_MODE_ERROR, "Testo non valido.");
-        maybeStartWake(d);
+        if (rearm_wake) maybeStartWake(d);
         return;
     }
     clean[sizeof(clean) - 1u] = '\0';
     rc = pokiTextNormalize(clean, norm, sizeof(norm));
     if (rc != POKI_OK || norm[0] == '\0') {
         daemonUiSet(d, POKI_UI_MODE_ERROR, "Non ho capito il comando.");
-        maybeStartWake(d);
+        if (rearm_wake) maybeStartWake(d);
         return;
     }
     pokiLogDebug("intent", "command text: %s", clean);
@@ -1069,14 +1102,14 @@ static void processCommand(struct pokiDaemon *d, const char *text) {
         else
             daemonUiSet(d, POKI_UI_MODE_ERROR,
                         reply[0] != '\0' ? reply : "Non riesco a eseguire il comando.");
-        maybeStartWake(d);
+        if (rearm_wake) maybeStartWake(d);
         return;
     }
 
     if (!d->llm_enabled) {
         daemonUiSet(d, POKI_UI_MODE_ERROR,
                     "Comando non riconosciuto. Abilita llm.enabled per le domande libere.");
-        maybeStartWake(d);
+        if (rearm_wake) maybeStartWake(d);
         return;
     }
 
@@ -1115,7 +1148,7 @@ static void processCommand(struct pokiDaemon *d, const char *text) {
             daemonUiSet(d, POKI_UI_MODE_ERROR, "Errore del servizio LLM.");
         }
     }
-    maybeStartWake(d);
+    if (rearm_wake) maybeStartWake(d);
 }
 
 /* Continue the wake pipeline after a capture session ends:
@@ -1124,26 +1157,54 @@ static void processCommand(struct pokiDaemon *d, const char *text) {
  *   WAKE + anything else     -> rearm WAKE
  *   COMMAND + transcript     -> process command, then rearm WAKE
  *   COMMAND + silent/timeout -> hide UI, rearm WAKE
+ *   PTT + transcript         -> strip optional wake word, process command,
+ *                               defer wake rearm so `poki listen` reads status
  * Cancelled sessions (mute, shutdown, PTT preemption) never rearm. */
 static void onListenFinished(struct pokiDaemon *d, int mode, const char *result) {
     int cancelled = strcmp(result, "cancelled") == 0;
 
-    if (mode == POKI_LISTEN_PTT || mode == POKI_LISTEN_NONE) return;
+    if (mode == POKI_LISTEN_NONE) return;
+
+    if (mode == POKI_LISTEN_PTT) {
+        if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK) {
+            if (d->last_text[0] != '\0') {
+                char norm[POKI_STT_TEXT_MAX];
+                char rest[POKI_STT_TEXT_MAX];
+                const char *cmd = d->last_text;
+
+                if (pokiTextNormalize(d->last_text, norm, sizeof(norm)) == POKI_OK &&
+                    pokiIntentMatchWake(norm, d->wake_word, rest, sizeof(rest)) == 1 &&
+                    rest[0] != '\0') {
+                    cmd = rest;
+                }
+                processCommand(d, cmd, 0);
+            } else {
+                pokiLogInfo("stt", "empty transcript (confidence=%d min=%d)", d->last_confidence,
+                            d->stt_min_confidence);
+                daemonUiSet(d, POKI_UI_MODE_ERROR, "Non ho sentito bene, riprova.");
+            }
+        }
+        if (!cancelled) scheduleWakeRearm(d);
+        return;
+    }
 
     if (mode == POKI_LISTEN_WAKE) {
         char norm[POKI_STT_TEXT_MAX];
         char rest[POKI_STT_TEXT_MAX];
         int matched = 0;
 
-        if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK &&
-            d->last_text[0] != '\0' &&
-            pokiTextNormalize(d->last_text, norm, sizeof(norm)) == POKI_OK) {
-            matched = pokiIntentMatchWake(norm, d->wake_word, rest, sizeof(rest));
+        if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK) {
+            if (d->last_text[0] == '\0') {
+                pokiLogInfo("stt", "empty transcript (confidence=%d min=%d)", d->last_confidence,
+                            d->stt_min_confidence);
+            } else if (pokiTextNormalize(d->last_text, norm, sizeof(norm)) == POKI_OK) {
+                matched = pokiIntentMatchWake(norm, d->wake_word, rest, sizeof(rest));
+            }
         }
         if (matched == 1) {
             pokiLogInfo("wake", "wake word detected");
             if (rest[0] != '\0') {
-                processCommand(d, rest);
+                processCommand(d, rest, 1);
                 return;
             }
             daemonUiSet(d, POKI_UI_MODE_LISTENING, "Dimmi pure.");
@@ -1161,7 +1222,7 @@ static void onListenFinished(struct pokiDaemon *d, int mode, const char *result)
     if (mode == POKI_LISTEN_COMMAND) {
         if (strcmp(result, "speech") == 0 && d->last_stt_state == POKI_STT_SESSION_OK &&
             d->last_text[0] != '\0') {
-            processCommand(d, d->last_text);
+            processCommand(d, d->last_text, 1);
             return;
         }
         daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
@@ -1234,6 +1295,7 @@ static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcF
             resp->payload_len = (uint32_t)strlen(resp->payload);
             return POKI_OK;
         case POKI_IPC_CMD_MUTE:
+            cancelWakeRearm(d);
             if (d->listening) finishListening(d, "cancelled");
             (void)daemonTransition(d, POKI_EVENT_MUTE);
             daemonUiSet(d, POKI_UI_MODE_HIDDEN, NULL);
@@ -1265,6 +1327,7 @@ static int handleCommand(struct pokiDaemon *d, const pokiIpcFrame *req, pokiIpcF
             resp->payload_len = (uint32_t)strlen(resp->payload);
             return POKI_OK;
         case POKI_IPC_CMD_SHUTDOWN:
+            cancelWakeRearm(d);
             if (d->listening) finishListening(d, "cancelled");
             (void)daemonTransition(d, POKI_EVENT_SHUTDOWN);
             snprintf(resp->payload, sizeof(resp->payload), "stopping");
@@ -1346,7 +1409,9 @@ static void onSignal(pokiEvLoop *loop, int fd, unsigned events, void *user) {
             pid_t w = waitpid(-1, &status, WNOHANG);
             if (w <= 0) break;
             if (w == d->gui_pid) {
-                pokiLogDebug("gui", "poki-gui exited (status=%d)", status);
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                    pokiLogDebug("gui", "poki-gui exited cleanly");
+                else pokiLogWarn("gui", "poki-gui exited unexpectedly (status=%d)", status);
                 d->gui_pid = 0;
             }
         }
@@ -1372,6 +1437,7 @@ int main(int argc, char **argv) {
     d.listen_fd = -1;
     d.capture_fd = -1;
     d.listen_timer = -1;
+    d.wake_rearm_timer = -1;
     d.ui_hide_timer = -1;
     pokiUiStateInit(&d.ui);
     d.state = POKI_STATE_IDLE;
@@ -1464,6 +1530,7 @@ int main(int argc, char **argv) {
     sdNotifyStopping();
     pokiLogInfo("daemon", "shutting down");
     if (d.listening) finishListening(&d, "cancelled");
+    cancelWakeRearm(&d);
     cancelUiHide(&d);
     if (d.gui_pid > 0) (void)kill(d.gui_pid, SIGTERM);
 

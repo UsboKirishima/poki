@@ -143,6 +143,8 @@ def test_listen_with_stt():
             f'stt.model {model}\n'
             'stt.language it\n'
             'stt.min_confidence 50\n'
+            'ui.autostart no\n'
+            'ui.hide_ms 0\n'
         )
         proc, sock = start_daemon(env, ['--config', str(conf)])
         try:
@@ -163,6 +165,49 @@ def test_listen_with_stt():
             log = stop_daemon(proc)
         # INFO logs are the default; transcripts must not appear there.
         assert label not in log, log
+
+
+def test_listen_executes_command_and_updates_ui():
+    """Push-to-talk executes deterministic intents and publishes UI state."""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env['XDG_RUNTIME_DIR'] = td
+        env['XDG_CONFIG_HOME'] = td
+        tmp = pathlib.Path(td)
+        fixture = tmp / 'fixture.pcm'
+        write_fixture(fixture, True)
+        model = tmp / 'model.bin'
+        write_test_model(model, 'che ore sono')
+        conf = tmp / 'poki.conf'
+        conf.write_text(
+            'log_level error\n'
+            'audio.backend fake\n'
+            f'audio.device {fixture}\n'
+            'audio.sample_rate 16000\n'
+            'audio.channels 1\n'
+            'audio.format s16le\n'
+            'vad.calibration_ms 40\n'
+            'vad.min_speech_ms 40\n'
+            'vad.hangover_ms 100\n'
+            'vad.adapt_noise no\n'
+            'listen.timeout_ms 5000\n'
+            'stt.engine auto\n'
+            f'stt.model {model}\n'
+            'stt.language it\n'
+            'stt.min_confidence 50\n'
+            'wake.enabled no\n'
+            'ui.autostart no\n'
+            'ui.hide_ms 0\n'
+        )
+        proc, sock = start_daemon(env, ['--config', str(conf)])
+        try:
+            p = run([str(POKI), 'listen'], env)
+            assert 'result=speech' in p.stdout, p.stdout
+            assert 'text=che ore sono' in p.stdout, p.stdout
+            line = poll_ui(env, 'reply')
+            assert ' text=Sono le ' in line and line.endswith('.'), line
+        finally:
+            stop_daemon(proc)
 
 
 def poll_ui(env, want_mode, timeout=5.0):
@@ -515,6 +560,7 @@ def main():
         stop_daemon(proc)
     test_listen()
     test_listen_with_stt()
+    test_listen_executes_command_and_updates_ui()
     test_wake_action()
     test_wake_unknown_without_llm()
     if os.environ.get('POKI_WITH_CURL') == '1':

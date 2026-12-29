@@ -33,6 +33,10 @@ static int test_wake_basic(void) {
     ASSERT_STR_EQ(rest, "");
     ASSERT_EQ(pokiIntentMatchWake("boki che ore sono", "poki", rest, sizeof(rest)), 1);
     ASSERT_STR_EQ(rest, "che ore sono");
+    ASSERT_EQ(pokiIntentMatchWake("pocket turn the volume down", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "turn the volume down");
+    ASSERT_EQ(pokiIntentMatchWake("poche che ore sono", "poki", rest, sizeof(rest)), 1);
+    ASSERT_STR_EQ(rest, "che ore sono");
     ASSERT_EQ(pokiIntentMatchWake("bochi", "poki", rest, sizeof(rest)), 1);
     ASSERT_STR_EQ(rest, "");
     ASSERT_EQ(pokiIntentMatchWake("pochi", "pochi", rest, sizeof(rest)), 1);

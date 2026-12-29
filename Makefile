@@ -196,7 +196,7 @@ lint:
 docs-check:
 	@./scripts/check-config-example.sh
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(BUILD_DIR)-*
 help:
 	@echo "Targets: release debug test test-integration asan ubsan tsan format-check lint docs-check clean help (WITH_ALSA=1 WITH_WHISPER=1 WITH_CURL=1 WITH_GUI=1)"
 -include $(OBJ_DIR)/*.d

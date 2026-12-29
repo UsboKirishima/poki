@@ -207,8 +207,8 @@ static int parseVolumeValue(const char *s, int *value_out) {
  * configured wake word normalizes to any member of this group, all members are
  * accepted. The list ends with NULL. */
 static const char *const poki_wake_variants[] = {
-    "poki",   "pokey", "poky", "poke",  "pochi",
-    "pocchi", "poci",  "boki", "bochi", NULL /* Terminator. */
+    "poki",  "pokey",  "poky",  "poke",  "pokie", "pockey", "pocki", "pocky", "pocket",
+    "pochi", "pocchi", "poche", "pochy", "poci",  "boki",   "bochi", "boci",  NULL /* Terminator. */
 };
 
 int pokiIntentMatchWake(const char *normalized, const char *wake_word, char *rest_out,

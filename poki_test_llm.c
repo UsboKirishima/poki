@@ -100,6 +100,10 @@ static int test_parse_anthropic_and_gemini(void) {
         "{\"content\":[{\"type\":\"text\",\"text\":\"Risposta\\nbreve\"}],\"stop_reason\":\"end\"}";
     const char *gbody = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":"
                         "\"Ecco \\u00e0\"}]},\"finishReason\":\"STOP\"}]}";
+    const char *gthink =
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,"
+        "\"text\":\"ragionamento interno\"},{\"text\":\"Risposta finale\"}]},\"finishReason\":"
+        "\"STOP\"}]}";
     char out[256];
 
     ASSERT_EQ(pokiLlmParseReply(POKI_LLM_FORMAT_ANTHROPIC, abody, strlen(abody), out, sizeof(out)),
@@ -108,6 +112,9 @@ static int test_parse_anthropic_and_gemini(void) {
     ASSERT_EQ(pokiLlmParseReply(POKI_LLM_FORMAT_GEMINI, gbody, strlen(gbody), out, sizeof(out)),
               POKI_OK);
     ASSERT_STR_EQ(out, "Ecco \xc3\xa0");
+    ASSERT_EQ(pokiLlmParseReply(POKI_LLM_FORMAT_GEMINI, gthink, strlen(gthink), out, sizeof(out)),
+              POKI_OK);
+    ASSERT_STR_EQ(out, "Risposta finale");
     return 0;
 }
 

@@ -45,6 +45,10 @@
  * Collection is opt-in through pokiCaptureConfig.utterance_max_samples. */
 #define POKI_CAPTURE_MAX_UTTERANCE_SAMPLES (60u * 16000u)
 
+/* Default pre-roll kept while waiting for speech in continuous mode: 1 s at
+ * the canonical 16 kHz rate. Enough for VAD ramp-up plus a lead-in margin. */
+#define POKI_CAPTURE_PREROLL_SAMPLES 16000u
+
 /* Event bits returned by pokiCaptureDrain(). */
 #define POKI_CAPTURE_EVENT_SPEECH_START 0x01u /* VAD entered speech. */
 #define POKI_CAPTURE_EVENT_SPEECH_END 0x02u   /* VAD left speech. */
@@ -61,6 +65,7 @@ typedef struct pokiCaptureConfig {
     const pokiVadConfig *vad;                /* NULL means VAD defaults. */
     size_t ring_cap_bytes;                   /* 0 means default (256 KiB). */
     size_t utterance_max_samples;            /* 0 disables utterance capture. */
+    int utterance_wait_for_speech;           /* 1: slide pre-roll until SPEECH_START. */
 } pokiCaptureConfig;
 
 /* Counters and current detector state, refreshed by pokiCaptureDrain(). */

@@ -57,10 +57,12 @@ struct pokiCapture {
 
     /* Optional utterance log for speech-to-text (main thread only). The
      * buffer is allocated at create time so Drain never allocates. */
-    int16_t *utterance;      /* Canonical samples, or NULL when disabled. */
-    size_t utterance_cap;    /* Capacity in samples. */
-    size_t utterance_len;    /* Samples written in the current session. */
-    int utterance_truncated; /* 1 once a complete frame did not fit. */
+    int16_t *utterance;            /* Canonical samples, or NULL when disabled. */
+    size_t utterance_cap;          /* Capacity in samples. */
+    size_t utterance_len;          /* Samples written in the current session. */
+    size_t utterance_preroll;      /* Whole-frame pre-roll kept before speech. */
+    int utterance_wait_for_speech; /* 1: slide pre-roll until SPEECH_START. */
+    int utterance_truncated;       /* 1 once a complete frame did not fit. */
 
     /* Event/stat state and cross-thread atomics. */
     atomic_uint_fast64_t dropped_bytes; /* Audio thread adds dropped bytes. */
@@ -164,6 +166,7 @@ void pokiCaptureConfigInit(pokiCaptureConfig *cfg) {
     cfg->vad = NULL;
     cfg->ring_cap_bytes = 0;
     cfg->utterance_max_samples = 0;
+    cfg->utterance_wait_for_speech = 0;
 }
 
 int pokiCaptureCreate(const pokiCaptureConfig *cfg, pokiCapture **out) {
@@ -267,6 +270,12 @@ int pokiCaptureCreate(const pokiCaptureConfig *cfg, pokiCapture **out) {
             goto fail;
         }
         cap->utterance_cap = c->utterance_max_samples;
+        cap->utterance_wait_for_speech = c->utterance_wait_for_speech ? 1 : 0;
+        if (cap->utterance_wait_for_speech) {
+            size_t keep = POKI_CAPTURE_PREROLL_SAMPLES;
+            if (keep > cap->utterance_cap / 2u) keep = cap->utterance_cap / 2u;
+            cap->utterance_preroll = (keep / POKI_VAD_FRAME_SAMPLES) * POKI_VAD_FRAME_SAMPLES;
+        }
     }
 
     atomic_init(&cap->dropped_bytes, 0);
@@ -364,12 +373,51 @@ int pokiCaptureDrain(pokiCapture *cap, unsigned *events_out) {
         for (i = 0; i < out_count; i++) {
             cap->frame_buf[cap->frame_len++] = cap->conv_buf[i];
             if (cap->frame_len == POKI_VAD_FRAME_SAMPLES) {
+                int waiting_for_speech =
+                    cap->utterance_wait_for_speech && (cap->vad.speech_starts == 0);
                 int ev = POKI_VAD_EVENT_NONE;
                 rc = pokiVadProcessFrame(&cap->vad, cap->frame_buf, POKI_VAD_FRAME_SAMPLES, &ev);
                 cap->frame_len = 0;
                 if (rc != POKI_OK) return rc;
                 if (cap->utterance != NULL) {
-                    if (cap->utterance_len + POKI_VAD_FRAME_SAMPLES <= cap->utterance_cap) {
+                    if (waiting_for_speech) {
+                        /* Continuous wake mode: keep a bounded sliding window
+                         * of recent frames while waiting for speech so long
+                         * silence never fills or truncates the utterance
+                         * buffer. On SPEECH_START trim to the pre-roll tail
+                         * so the onset is preserved without old silence. */
+                        size_t keep = cap->utterance_preroll;
+                        if (keep > 0) {
+                            size_t limit = keep * 2u;
+                            if (limit > cap->utterance_cap) limit = cap->utterance_cap;
+                            if (ev == POKI_VAD_EVENT_SPEECH_START) {
+                                size_t tail = keep - POKI_VAD_FRAME_SAMPLES;
+                                if (cap->utterance_len > tail) {
+                                    memmove(cap->utterance,
+                                            cap->utterance + (cap->utterance_len - tail),
+                                            tail * sizeof(int16_t));
+                                    cap->utterance_len = tail;
+                                }
+                            } else if (cap->utterance_len + POKI_VAD_FRAME_SAMPLES > limit) {
+                                size_t tail = keep;
+                                if (tail + POKI_VAD_FRAME_SAMPLES > cap->utterance_cap)
+                                    tail = cap->utterance_cap - POKI_VAD_FRAME_SAMPLES;
+                                if (tail > cap->utterance_len) tail = cap->utterance_len;
+                                memmove(cap->utterance,
+                                        cap->utterance + (cap->utterance_len - tail),
+                                        tail * sizeof(int16_t));
+                                cap->utterance_len = tail;
+                            }
+                            memcpy(cap->utterance + cap->utterance_len, cap->frame_buf,
+                                   POKI_VAD_FRAME_SAMPLES * sizeof(int16_t));
+                            cap->utterance_len += POKI_VAD_FRAME_SAMPLES;
+                        } else if (ev == POKI_VAD_EVENT_SPEECH_START &&
+                                   POKI_VAD_FRAME_SAMPLES <= cap->utterance_cap) {
+                            memcpy(cap->utterance, cap->frame_buf,
+                                   POKI_VAD_FRAME_SAMPLES * sizeof(int16_t));
+                            cap->utterance_len = POKI_VAD_FRAME_SAMPLES;
+                        }
+                    } else if (cap->utterance_len + POKI_VAD_FRAME_SAMPLES <= cap->utterance_cap) {
                         memcpy(cap->utterance + cap->utterance_len, cap->frame_buf,
                                POKI_VAD_FRAME_SAMPLES * sizeof(int16_t));
                         cap->utterance_len += POKI_VAD_FRAME_SAMPLES;
