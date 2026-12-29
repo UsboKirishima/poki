@@ -166,7 +166,7 @@ static int test_hangover_bridges_pauses(void) {
     return 0;
 }
 
-static int test_single_frame_click_rejected(void) {
+static int test_click_rejected_and_onset_bridges_dip(void) {
     pokiVadConfig cfg;
     pokiVad v;
     int16_t speech[POKI_VAD_FRAME_SAMPLES];
@@ -182,22 +182,26 @@ static int test_single_frame_click_rejected(void) {
     fillSquare(speech, POKI_VAD_FRAME_SAMPLES, 4000);
     fillSquare(silence, POKI_VAD_FRAME_SAMPLES, 0);
 
-    /* Two candidates followed by silence resets the run. */
+    /* An isolated click must never start speech, even with onset tolerance. */
+    ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+    for (i = 0; i < (int)POKI_VAD_ONSET_GAP_FRAMES + 1; i++) {
+        ASSERT_EQ(pokiVadProcessFrame(&v, silence, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+        ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+    }
+    ASSERT_EQ(pokiVadIsSpeech(&v), 0);
+    ASSERT_EQ(v.speech_starts, 0);
+
+    /* A brief gap inside a real onset is bridged instead of resetting it. */
     for (i = 0; i < 2; i++) {
         ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
         ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
     }
     ASSERT_EQ(pokiVadProcessFrame(&v, silence, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
     ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
-    ASSERT_EQ(pokiVadIsSpeech(&v), 0);
-    ASSERT_EQ(v.speech_starts, 0);
-
-    /* Three consecutive candidates start speech. */
-    for (i = 0; i < 3; i++) {
-        ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
-        if (i < 2) ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
-        else ASSERT_EQ(ev, POKI_VAD_EVENT_SPEECH_START);
-    }
+    ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    ASSERT_EQ(ev, POKI_VAD_EVENT_SPEECH_START);
+    ASSERT_EQ(v.speech_starts, 1);
     return 0;
 }
 
@@ -254,9 +258,9 @@ static int test_adaptive_noise_floor(void) {
 
     pokiVadInit(&va, &adaptive);
     pokiVadInit(&vf, &frozen);
-    /* About -66 dBFS: above min_db (-70) but below floor + threshold (-64),
-     * so this is a non-speech frame that should raise the adaptive floor. */
-    fillSquare(quiet, POKI_VAD_FRAME_SAMPLES, 16);
+    /* About -72 dBFS: below the absolute gate (-70), so a non-speech frame
+     * that should raise the adaptive floor. */
+    fillSquare(quiet, POKI_VAD_FRAME_SAMPLES, 8);
     start_floor = va.noise_db;
 
     for (i = 0; i < 60; i++) {
@@ -266,14 +270,70 @@ static int test_adaptive_noise_floor(void) {
         ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
     }
     ASSERT_TRUE(va.noise_db > start_floor + 2.0);
-    ASSERT_TRUE(va.noise_db < -66.0 && va.noise_db > -68.0);
+    ASSERT_TRUE(va.noise_db < -70.0 && va.noise_db > -76.0);
     ASSERT_TRUE(fabs(vf.noise_db - start_floor) < 1e-9);
 
-    /* Digital silence must not drag the floor below min_db. */
+    /* Digital silence must not drag the floor below the dBFS limit. */
     fillSquare(quiet, POKI_VAD_FRAME_SAMPLES, 0);
     for (i = 0; i < 200; i++)
         ASSERT_EQ(pokiVadProcessFrame(&va, quiet, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
-    ASSERT_TRUE(va.noise_db >= (double)adaptive.min_db);
+    ASSERT_TRUE(va.noise_db >= -120.0);
+    return 0;
+}
+
+/* Regression: a quiet room with strict user settings (12 dB above floor,
+ * -40 dBFS absolute gate, 200 ms minimum speech, 200 ms calibration) used to
+ * pin the floor at min_db, requiring -28 dBFS absolute and dropping a short,
+ * quiet "Poki" wake word completely. */
+static int test_quiet_room_strict_config(void) {
+    pokiVadConfig cfg;
+    pokiVad v;
+    int16_t silence[POKI_VAD_FRAME_SAMPLES];
+    int16_t speech[POKI_VAD_FRAME_SAMPLES];
+    int16_t burst[POKI_VAD_FRAME_SAMPLES];
+    int ev = POKI_VAD_EVENT_NONE;
+    int i = 0;
+
+    cfg.threshold_db = 12;
+    cfg.min_db = -40;
+    cfg.hangover_frames = 50;
+    cfg.min_speech_frames = 10;
+    cfg.calibration_frames = 10;
+    cfg.adapt_noise = 1;
+    pokiVadInit(&v, &cfg);
+    fillSquare(silence, POKI_VAD_FRAME_SAMPLES, 0);
+    fillSquare(speech, POKI_VAD_FRAME_SAMPLES, 583);  /* About -35 dBFS. */
+    fillSquare(burst, POKI_VAD_FRAME_SAMPLES, 16000); /* About -6 dBFS. */
+
+    /* A transient sound during calibration must not poison the floor. */
+    for (i = 0; i < 10; i++) {
+        ASSERT_EQ(pokiVadProcessFrame(&v, i == 4 ? burst : silence, POKI_VAD_FRAME_SAMPLES, &ev),
+                  POKI_OK);
+        ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+    }
+    ASSERT_TRUE(v.noise_db < -110.0);
+
+    for (i = 0; i < 10; i++) {
+        ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+        if (i < 9) ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+        else ASSERT_EQ(ev, POKI_VAD_EVENT_SPEECH_START);
+    }
+    ASSERT_EQ(v.speech_starts, 1);
+
+    /* Regression: live capture of "Poki" through ALSA/PipeWire often shows
+     * nine speech frames, a four-frame syllable dip, then five more speech
+     * frames. Strict consecutive counting never reaches ten and times out. */
+    pokiVadReset(&v);
+    for (i = 0; i < 10; i++)
+        ASSERT_EQ(pokiVadProcessFrame(&v, silence, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    for (i = 0; i < 9; i++)
+        ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+    for (i = 0; i < 4; i++)
+        ASSERT_EQ(pokiVadProcessFrame(&v, silence, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    ASSERT_EQ(ev, POKI_VAD_EVENT_NONE);
+    ASSERT_EQ(pokiVadProcessFrame(&v, speech, POKI_VAD_FRAME_SAMPLES, &ev), POKI_OK);
+    ASSERT_EQ(ev, POKI_VAD_EVENT_SPEECH_START);
     return 0;
 }
 
@@ -307,9 +367,10 @@ int main(void) {
     TEST(test_defaults_and_clamping);
     TEST(test_start_and_end);
     TEST(test_hangover_bridges_pauses);
-    TEST(test_single_frame_click_rejected);
+    TEST(test_click_rejected_and_onset_bridges_dip);
     TEST(test_calibration_suppresses_events);
     TEST(test_adaptive_noise_floor);
+    TEST(test_quiet_room_strict_config);
     TEST(test_invalid_and_reset);
     TEST_SUMMARY();
 }

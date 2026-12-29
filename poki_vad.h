@@ -27,6 +27,11 @@
 #define POKI_VAD_FRAME_MS 20u
 #define POKI_VAD_FRAME_SAMPLES 320u
 
+/* Consecutive non-candidate frames tolerated during speech onset (100 ms).
+ * Long enough to bridge a syllable gap or a capture resampling dip, short
+ * enough that isolated clicks cannot accumulate toward a speech start. */
+#define POKI_VAD_ONSET_GAP_FRAMES 5u
+
 /* Events returned by pokiVadProcessFrame(). A frame produces at most one. */
 enum pokiVadEvent {
     POKI_VAD_EVENT_NONE = 0,
@@ -44,18 +49,22 @@ enum pokiVadState { POKI_VAD_SILENCE = 0, POKI_VAD_SPEECH = 1 };
  *   above the adaptive noise floor. 8 dB is conservative enough to ignore
  *   steady hum while still catching normal speech.
  * min_db:
- *   Absolute gate in dBFS. Ambient noise below this level is never speech,
- *   and the noise floor is clamped so it cannot fall below it. This avoids a
- *   near-silent room producing an absurdly low threshold.
+ *   Absolute gate in dBFS. Frames below this level are never speech, so the
+ *   effective threshold is max(min_db, floor + threshold_db). It does NOT clamp
+ *   the noise floor upward: in a quiet room, speech at -35 dBFS must still be
+ *   heard even when the user sets a high threshold_db.
  * hangover_frames:
  *   Number of consecutive non-speech frames tolerated while in SPEECH before
  *   emitting SPEECH_END. 15 frames = 300 ms covers normal word gaps.
  * min_speech_frames:
- *   Consecutive candidate frames required before SPEECH_START. 2 frames =
- *   40 ms rejects single-frame clicks.
+ *   Candidate frames required before SPEECH_START. Brief pauses (up to
+ *   POKI_VAD_ONSET_GAP_FRAMES) inside the onset are bridged, because even a
+ *   short wake word can contain a 60-100 ms dip between syllables, and the
+ *   capture path can drop a frame at a sample-rate boundary. 2 frames = 40 ms
+ *   still rejects isolated clicks.
  * calibration_frames:
- *   Initial frames averaged into the noise floor without emitting events.
- *   5 frames = 100 ms. Set to 0 in tests that want frame-zero behavior.
+ *   Initial frames whose quietest level seeds the noise floor without emitting
+ *   events. 5 frames = 100 ms. Set to 0 in tests that want frame-zero behavior.
  * adapt_noise:
  *   1 enables slow noise-floor adaptation while running; 0 freezes it.
  */
@@ -73,12 +82,13 @@ typedef struct pokiVad {
     pokiVadConfig cfg;      /* Effective (clamped) configuration. */
     int state;              /* enum pokiVadState. */
     int hangover_left;      /* Silent frames left before SPEECH_END. */
-    int speech_run;         /* Consecutive candidate frames in SILENCE. */
+    int speech_run;         /* Candidate frames accumulated for onset. */
+    int onset_gap_left;     /* Non-candidate frames tolerated for onset. */
     int last_db;            /* Last frame level in dBFS (rounded). */
     int last_speech;        /* 1 if the last frame was a candidate. */
     int calib_left;         /* Remaining calibration frames. */
     int calib_count;        /* Frames accumulated in calibration. */
-    double calib_sum;       /* Sum of calibration dB levels. */
+    double calib_min;       /* Quietest calibration dB level. */
     double noise_db;        /* Adaptive noise floor in dBFS. */
     uint64_t frames;        /* Total frames processed. */
     uint64_t speech_frames; /* Frames classified as speech candidates. */

@@ -57,7 +57,7 @@ audio.ring_bytes 262144
 vad.threshold_db 8
 
 # vad.min_db is the absolute silence gate in dBFS (-120..0). Frames below it
-# are never speech and the noise floor cannot fall below it.
+# are never speech; it does not raise the adaptive noise floor in a quiet room.
 vad.min_db -50
 
 # vad.hangover_ms is how long silence is tolerated while in speech before
@@ -68,8 +68,8 @@ vad.hangover_ms 300
 # utterance (20..60000; default 40 ms = 2 frames).
 vad.min_speech_ms 40
 
-# vad.calibration_ms is the initial audio averaged into the noise floor
-# without emitting speech events (0..60000; default 100 ms).
+# vad.calibration_ms is the initial audio whose quietest frame seeds the noise
+# floor without emitting speech events (0..60000; default 100 ms).
 vad.calibration_ms 100
 
 # vad.adapt_noise enables slow noise-floor adaptation while running.
