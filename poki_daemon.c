@@ -269,6 +269,19 @@ static int loadListenConfig(struct pokiDaemon *d) {
     int v = 0;
     int ms = 0;
     int ch = 0;
+    char level_name[16];
+
+    /* Apply the documented log_level key early, before any startup logs. */
+    rc = cfgGetStringDefault(&d->cfg, "log_level", "info", level_name, sizeof(level_name));
+    if (rc != POKI_OK) return rc;
+    if (strcmp(level_name, "error") == 0) pokiLogSetLevel(POKI_LOG_ERROR);
+    else if (strcmp(level_name, "warn") == 0) pokiLogSetLevel(POKI_LOG_WARN);
+    else if (strcmp(level_name, "info") == 0) pokiLogSetLevel(POKI_LOG_INFO);
+    else if (strcmp(level_name, "debug") == 0) pokiLogSetLevel(POKI_LOG_DEBUG);
+    else {
+        fprintf(stderr, "pokid: invalid config log_level (expected error, warn, info, debug)\n");
+        return POKI_EINVAL;
+    }
 
     rc = cfgGetStringDefault(&d->cfg, "audio.backend", "auto", d->audio_backend,
                              sizeof(d->audio_backend));

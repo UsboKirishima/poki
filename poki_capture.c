@@ -17,6 +17,7 @@
 
 #include "poki_capture.h"
 
+#include "poki_log.h"
 #include "poki_mem.h"
 #include "poki_pcm.h"
 #include "poki_ring.h"
@@ -379,6 +380,11 @@ int pokiCaptureDrain(pokiCapture *cap, unsigned *events_out) {
                 rc = pokiVadProcessFrame(&cap->vad, cap->frame_buf, POKI_VAD_FRAME_SAMPLES, &ev);
                 cap->frame_len = 0;
                 if (rc != POKI_OK) return rc;
+                /* Main thread only, and pokiLogDebug drops immediately when
+                 * log_level is not debug. Never called from the audio callback. */
+                pokiLogDebug("vad", "frame=%llu db=%d floor=%.1f run=%d speech=%d ev=%d",
+                             (unsigned long long)cap->vad.frames, cap->vad.last_db,
+                             cap->vad.noise_db, cap->vad.speech_run, cap->vad.last_speech, ev);
                 if (cap->utterance != NULL) {
                     if (waiting_for_speech) {
                         /* Continuous wake mode: keep a bounded sliding window
